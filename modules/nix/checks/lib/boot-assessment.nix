@@ -51,7 +51,7 @@ pkgs.testers.runNixOSTest {
 
       def entry(generation):
           return machine.succeed(
-              f"grep -l 'version Generation {generation} ' /boot/loader/entries/nixos-*.conf"
+              f"grep -lx 'version {generation}' /boot/loader/entries/nixos-*.conf"
           ).strip()
 
       def blessing():
