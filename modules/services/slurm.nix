@@ -186,7 +186,12 @@ in
           };
           controlMachine = masterHostname;
           clusterName = if clusterRec == null then "" else clusterRec.id;
-          procTrackType = "proctrack/pgid";
+          procTrackType = "proctrack/cgroup";
+
+          extraCgroupConfig = ''
+            ConstrainCores=yes
+            ConstrainRAMSpace=yes
+          '';
 
           nodeName = nodeNameList;
 
@@ -203,7 +208,9 @@ in
             AccountingStorageType=accounting_storage/slurmdbd
             AccountingStorageHost=${masterHostname}
             AccountingStoragePort=${toString ports.accounting}
-            JobAcctGatherType=jobacct_gather/linux
+            JobAcctGatherType=jobacct_gather/cgroup
+            TaskPlugin=task/cgroup,task/affinity
+            PrologFlags=Contain
           '';
         };
 
