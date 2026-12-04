@@ -61,6 +61,7 @@ let
       "decommissioned"
     ]);
   monitoredHosts = filter isMonitoredHost (attrValues hosts);
+  buildbarnMonitoring = import ./buildbarn-monitoring.nix { inherit lib; };
   monitoringPorts = unique (
     concatMap (
       h:
@@ -68,6 +69,9 @@ let
         map (exporter: exporterPortMap.${exporter} or null) (h.monitoring.exporters or [ ])
       )
     ) monitoredHosts
+    ++ buildbarnMonitoring.portsOf (
+      buildbarnMonitoring.targetsOf { inherit clusters hosts hostToCluster; }
+    )
   );
   userOwnsAdminClient =
     uid:

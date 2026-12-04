@@ -35,14 +35,36 @@ let
     lib.concatMap (h: h.monitoring.exporters or [ ]) (lib.attrValues scrapeableHosts)
   );
 
+  qualify = id: if cfg.targetDomain == null then id else "${id}.${cfg.targetDomain}";
+
+  buildbarnMonitoring = import ../lib/buildbarn-monitoring.nix { inherit lib; };
+  buildbarnTargets = buildbarnMonitoring.targetsOf {
+    clusters = cluster.clusters or { };
+    hosts = cluster.hosts or { };
+    hostToCluster = cluster.hostToCluster or { };
+  };
+  buildbarnJobs = lib.concatMap (
+    role:
+    let
+      targets = lib.filter (id: scrapeableHosts ? ${id}) buildbarnTargets.${role};
+    in
+    lib.optional (targets != [ ]) {
+      job_name = "buildbarn-${role}";
+      scrape_interval = "30s";
+      static_configs = [
+        {
+          targets = map (id: "${qualify id}:${toString (buildbarnMonitoring.portOf role)}") targets;
+        }
+      ];
+    }
+  ) buildbarnMonitoring.roles;
+
   mkScrapeJob =
     exporter:
     let
       port = exporterPortMap.${exporter};
       matches = h: elem exporter (h.monitoring.exporters or [ ]);
       matched = lib.filterAttrs (_: matches) scrapeableHosts;
-
-      qualify = id: if cfg.targetDomain == null then id else "${id}.${cfg.targetDomain}";
 
       mkTargetGroup =
         alwaysOn:
@@ -101,7 +123,7 @@ let
         cluster = "fleet";
       };
     };
-    scrape_configs = (lib.concatMap mkScrapeJob deployedExporters) ++ extraJobs;
+    scrape_configs = (lib.concatMap mkScrapeJob deployedExporters) ++ buildbarnJobs ++ extraJobs;
   };
 
   scrapeConfigFile = pkgs.writeText "vm-scrape.yml" (builtins.toJSON scrapeConfig);

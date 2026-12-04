@@ -263,6 +263,7 @@ in
           "decommissioned"
         ]);
       monitoredHosts = filter isMonitoredHost (attrValues hosts);
+      buildbarnMonitoring = import ./buildbarn-monitoring.nix { inherit lib; };
       monitoringPorts = unique (
         concatMap (
           h:
@@ -270,6 +271,12 @@ in
             map (exporter: exporterPortMap.${exporter} or null) (h.monitoring.exporters or [ ])
           )
         ) monitoredHosts
+        ++ buildbarnMonitoring.portsOf (
+          buildbarnMonitoring.targetsOf {
+            inherit clusters hosts;
+            inherit (inventory) hostToCluster;
+          }
+        )
       );
 
       loginTagOf =
