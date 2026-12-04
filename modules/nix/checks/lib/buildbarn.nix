@@ -1,0 +1,255 @@
+{ pkgs, ... }:
+let
+  inherit (pkgs) lib;
+
+  buildbarn = import ../../../services/buildbarn/config.nix { inherit lib; };
+
+  toolchain = pkgs.buildEnv {
+    name = "buildbarn-test-toolchain";
+    paths = [
+      pkgs.bash
+      pkgs.coreutils
+    ];
+  };
+  image = buildbarn.imageOf "test" (toString toolchain);
+
+  project = pkgs.runCommand "buildbarn-test-project" { } ''
+    mkdir -p $out/toolchains $out/platforms $out/none
+    touch $out/.buckroot $out/none/BUCK
+
+    cat > $out/.buckconfig <<'EOF'
+    [cells]
+      root = .
+      prelude = prelude
+      toolchains = toolchains
+      none = none
+
+    [cell_aliases]
+      config = prelude
+      ovr_config = prelude
+      fbcode = none
+      fbsource = none
+      fbcode_macros = none
+      buck = none
+
+    [external_cells]
+      prelude = bundled
+
+    [parser]
+      target_platform_detector_spec = target:root//...->prelude//platforms:default target:prelude//...->prelude//platforms:default target:toolchains//...->prelude//platforms:default
+
+    [build]
+      execution_platforms = root//platforms:remote
+
+    [buck2_re_client]
+      engine_address = grpc://localhost:8980
+      action_cache_address = grpc://localhost:8980
+      cas_address = grpc://localhost:8980
+      tls = false
+      instance_name =
+    EOF
+
+    cat > $out/toolchains/BUCK <<'EOF'
+    load("@prelude//toolchains:genrule.bzl", "system_genrule_toolchain")
+
+    system_genrule_toolchain(
+        name = "genrule",
+        visibility = ["PUBLIC"],
+    )
+    EOF
+
+    cat > $out/platforms/BUCK <<'EOF'
+    load(":defs.bzl", "remote_platform")
+
+    remote_platform(
+        name = "remote",
+        cpu_configuration = "prelude//cpu:x86_64",
+        os_configuration = "prelude//os:linux",
+    )
+    EOF
+
+    cat > $out/platforms/defs.bzl <<'EOF'
+    load("@prelude//cfg/exec_platform:marker.bzl", "get_exec_platform_marker")
+
+    def _remote_platform_impl(ctx):
+        constraints = dict()
+        constraints.update(ctx.attrs.cpu_configuration[ConfigurationInfo].constraints)
+        constraints.update(ctx.attrs.os_configuration[ConfigurationInfo].constraints)
+        cfg = ConfigurationInfo(constraints = constraints, values = {})
+        platform = ExecutionPlatformInfo(
+            label = ctx.label.raw_target(),
+            configuration = cfg,
+            executor_config = CommandExecutorConfig(
+                local_enabled = True,
+                remote_enabled = True,
+                use_limited_hybrid = False,
+                remote_execution_properties = {
+                    "OSFamily": "linux",
+                    "container-image": "${image}",
+                },
+                remote_execution_use_case = "buck2-default",
+                remote_output_paths = "output_paths",
+            ),
+        )
+        return [
+            DefaultInfo(),
+            platform,
+            PlatformInfo(label = str(ctx.label.raw_target()), configuration = cfg),
+            ExecutionPlatformRegistrationInfo(
+                platforms = [platform],
+                exec_marker_constraint = get_exec_platform_marker(),
+            ),
+        ]
+
+    remote_platform = rule(
+        impl = _remote_platform_impl,
+        attrs = {
+            "cpu_configuration": attrs.dep(providers = [ConfigurationInfo]),
+            "os_configuration": attrs.dep(providers = [ConfigurationInfo]),
+        },
+    )
+    EOF
+
+    cat > $out/BUCK <<'EOF'
+    [
+        genrule(
+            name = name,
+            out = "host",
+            cmd = "echo {} >/dev/null; uname -n > $OUT".format(name),
+            env = {"BUILDBARN_AFFINITY_KEY": "agent/crate"},
+            remote = True,
+        )
+        for name in ["first", "second", "third"]
+    ]
+
+    genrule(
+        name = "plain",
+        out = "host",
+        cmd = "uname -n > $OUT",
+        remote = True,
+    )
+    EOF
+  '';
+
+  common = {
+    imports = [ ../../../services/buildbarn ];
+    services.cluster-buildbarn = {
+      schedulerHost = "scheduler";
+      storageHosts = [
+        "worker1"
+        "worker2"
+      ];
+      toolchains.test = toString toolchain;
+      frontend.enable = true;
+      storage.sizeGiB = 1;
+      openFirewall = true;
+    };
+    virtualisation.memorySize = 1536;
+  };
+
+  worker = {
+    imports = [ common ];
+    services.cluster-buildbarn = {
+      storage.enable = true;
+      worker = {
+        enable = true;
+        slots = 2;
+        affinity.enable = true;
+      };
+    };
+    services.prometheus.exporters.node = {
+      enable = true;
+      openFirewall = true;
+    };
+  };
+in
+pkgs.testers.runNixOSTest {
+  name = "buildbarn";
+
+  node.specialArgs = {
+    host = null;
+    cluster = null;
+  };
+
+  nodes = {
+    scheduler = {
+      imports = [ common ];
+      services.cluster-buildbarn.scheduler = {
+        enable = true;
+        affinityHosts = {
+          worker1 = 2;
+          worker2 = 2;
+        };
+      };
+    };
+
+    worker1 = {
+      imports = [ worker ];
+      environment.systemPackages = [ pkgs.buck2 ];
+      virtualisation.memorySize = lib.mkForce 3072;
+    };
+
+    worker2 = worker;
+  };
+
+  testScript = ''
+    import json
+
+    start_all()
+
+    for node in (worker1, worker2):
+        node.wait_for_unit("buildbarn-storage.service")
+        node.wait_for_unit("buildbarn-worker.service")
+        node.wait_for_open_port(8981)
+    scheduler.wait_for_unit("buildbarn-scheduler.service")
+    scheduler.wait_for_unit("buildbarn-router.service")
+    scheduler.wait_for_open_port(8982)
+    scheduler.wait_for_open_port(8983)
+    worker1.wait_for_open_port(8980)
+
+    with subtest("every worker registers its shared and affinity queues"):
+        scheduler.wait_until_succeeds(
+            "test $(curl -sf localhost:9982/metrics"
+            " | grep -c '^buildbarn_builder_in_memory_build_queue_workers_created_total') -eq 3",
+            timeout=120,
+        )
+
+    worker1.succeed("cp -r ${project} /root/project && chmod -R u+w /root/project")
+
+    def build(*targets):
+        return worker1.succeed(
+            "cd /root/project && HOME=/root buck2 build --remote-only --show-full-output "
+            + " ".join(targets)
+            + " 2>&1"
+        )
+
+    def output_of(log, target):
+        for line in log.splitlines():
+            if line.startswith(f"root//:{target} "):
+                return worker1.succeed(f"cat {line.split()[1]}").strip()
+        raise AssertionError(f"no output for {target} in:\n{log}")
+
+    with subtest("actions with one affinity key run on one worker host"):
+        log = build("//:first", "//:second", "//:plain")
+        home = output_of(log, "first")
+        assert home in ("worker1", "worker2"), f"unexpected worker {home!r}"
+        assert output_of(log, "second") == home, log
+        assert output_of(log, "plain") in ("worker1", "worker2"), log
+
+    with subtest("the router keeps the home across a restart, and the scheduler keeps running"):
+        homes = json.loads(scheduler.succeed("cat /var/lib/buildbarn/router/homes.json"))
+        assert homes == {"agent/crate": home}, homes
+        invocation = "systemctl show -p InvocationID --value buildbarn-scheduler.service"
+        scheduler_run = scheduler.succeed(invocation)
+        scheduler.succeed("systemctl restart buildbarn-router.service")
+        scheduler.wait_for_open_port(8985)
+        assert scheduler.succeed(invocation) == scheduler_run, "restarting the router restarted the scheduler"
+        assert output_of(build("//:third"), "third") == home
+
+    with subtest("plain actions come from the cache, affinity actions do not"):
+        worker1.succeed("cd /root/project && HOME=/root buck2 clean")
+        log = build("//:plain", "//:first")
+        assert "cached: 1, remote: 1" in log, log
+        assert output_of(log, "first") == home, log
+  '';
+}

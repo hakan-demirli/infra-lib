@@ -1024,6 +1024,42 @@ let
         ) "cluster '${c.id}' cluster_fs backend=nfs requires only the nfs payload")
       ];
 
+  clusterRemoteExecutionContract =
+    c:
+    let
+      re = c.remote_execution;
+      members = effectiveAllClusterHosts.${c.id} or [ ];
+      memberRef =
+        field: hid:
+        optional (!elem hid members)
+          "cluster '${c.id}' remote_execution.${field} references '${hid}', which is not a member of the cluster";
+    in
+    optionals (re != null) (concatLists [
+      (memberRef "scheduler" re.scheduler)
+      (concatMap (memberRef "storage") re.storage)
+      (optional (length re.storage > 2)
+        "cluster '${c.id}' remote_execution.storage lists ${toString (length re.storage)} hosts; Buildbarn mirrors at most two"
+      )
+      (optional (
+        length re.storage != length (unique re.storage)
+      ) "cluster '${c.id}' remote_execution.storage has duplicate hosts")
+      (optional (
+        re.affinity.move_below >= re.affinity.move_above
+      ) "cluster '${c.id}' remote_execution.affinity.move_below must be lower than move_above")
+      (optional (
+        !any (hid: (hosts.${hid}.remote_execution_worker or null) != null) members
+      ) "cluster '${c.id}' has remote_execution but no host with remote_execution_worker")
+    ]);
+
+  hostRemoteExecutionWorkerContract =
+    h:
+    let
+      cid = hostToCluster.${h.id} or null;
+    in
+    optional (
+      h.remote_execution_worker != null && (cid == null || clusters.${cid}.remote_execution == null)
+    ) "host '${h.id}' sets remote_execution_worker, but its cluster has no remote_execution";
+
   clusterParentRef =
     c:
     optional (
@@ -1287,6 +1323,7 @@ let
     (mapAttrsToList (_: hostLocalStorageContract) hosts)
     (mapAttrsToList (_: hostMonitoringContract) hosts)
     (mapAttrsToList (_: hostSlurmContract) hosts)
+    (mapAttrsToList (_: hostRemoteExecutionWorkerContract) hosts)
     (mapAttrsToList (_: hostVirtContract) hosts)
     (mapAttrsToList (_: hostTailnetExitNodeContract) hosts)
     (mapAttrsToList (_: teamMemberRefs) explicitTeams)
@@ -1300,6 +1337,7 @@ let
     (mapAttrsToList (_: clusterSingleUserRoot) explicitClusters)
     (mapAttrsToList (_: clusterNetworkRefs) explicitClusters)
     (mapAttrsToList (_: clusterFsContract) explicitClusters)
+    (mapAttrsToList (_: clusterRemoteExecutionContract) explicitClusters)
     (mapAttrsToList (_: clusterParentRef) explicitClusters)
     (mapAttrsToList (_: clusterProjectRef) explicitClusters)
     (mapAttrsToList (_: networkEgressRefs) networks)

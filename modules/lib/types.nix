@@ -15,6 +15,7 @@ let
   date = strMatching "^[0-9]{4}-[0-9]{2}-[0-9]{2}$";
   tailnetTag = strMatching "^tag:[a-z0-9][a-z0-9-]*$";
   diskById = strMatching "^/dev/disk/by-id/[^/]+$";
+  storePath = strMatching "^/nix/store/[0-9a-df-np-sv-z]{32}-[^/]+$";
 
   memberRole = enum [
     "admin"
@@ -672,6 +673,29 @@ let
     };
   };
 
+  hostRemoteExecutionWorker = submodule {
+    options = {
+      slots = mkOption {
+        type = nullOr ints.positive;
+        default = null;
+        description = "Actions that run at the same time on each toolchain. Null uses the logical CPU count.";
+      };
+      cache_gib = mkOption {
+        type = ints.positive;
+        default = 8;
+        description = "Size of the local cache of action input files.";
+      };
+      affinity = mkOption {
+        type = bool;
+        default = true;
+        description = ''
+          Whether the host takes affinity actions, which keep state on the
+          host between runs, such as rustc incremental directories.
+        '';
+      };
+    };
+  };
+
   location = submodule {
     options = {
       kind = mkOption {
@@ -994,6 +1018,11 @@ let
       slurm_weight = mkOption {
         type = ints.positive;
         default = 100;
+      };
+      remote_execution_worker = mkOption {
+        type = nullOr hostRemoteExecutionWorker;
+        default = null;
+        description = "Runs a worker of the remote execution service of the host's cluster.";
       };
       tailnet_member = mkOption {
         type = bool;
@@ -1331,6 +1360,73 @@ let
     };
   };
 
+  remoteExecutionToolchain = submodule {
+    options.store_path = mkOption {
+      type = storePath;
+      description = ''
+        Store path whose bin directory is the PATH of actions that use the
+        toolchain. Workers realise it from their substituters before they
+        start, so it must be in a binary cache that they trust.
+      '';
+    };
+  };
+
+  remoteExecutionAffinity = submodule {
+    options = {
+      slots_per_worker = mkOption {
+        type = ints.positive;
+        default = 2;
+        description = "Affinity actions that run at the same time on each worker host.";
+      };
+      move_above = mkOption {
+        type = number;
+        default = 1.5;
+        description = "Load per thread above which an affinity key may move to another host.";
+      };
+      move_below = mkOption {
+        type = number;
+        default = 0.5;
+        description = "Load per thread below which a host may take a moved affinity key.";
+      };
+      state_max_age_days = mkOption {
+        type = ints.positive;
+        default = 14;
+        description = "Days after which a worker deletes affinity state that no action used.";
+      };
+    };
+  };
+
+  clusterRemoteExecution = submodule {
+    options = {
+      scheduler = mkOption {
+        type = hostId;
+        description = "Host that runs bb_scheduler and the affinity router.";
+      };
+      storage = mkOption {
+        type = nonEmptyListOf hostId;
+        description = "Hosts that keep the CAS and the action cache. With two hosts, each blob is on both.";
+      };
+      storage_size_gib = mkOption {
+        type = ints.positive;
+        default = 64;
+        description = "Size of the CAS on each storage host.";
+      };
+      toolchains = mkOption {
+        type = attrsOf remoteExecutionToolchain;
+        default = { };
+        description = ''
+          Pinned execution environments of the workers, for toolchains that
+          the fleet does not build itself. An action selects one with the
+          platform property container-image=<name>@<store path hash>.
+        '';
+      };
+      affinity = mkOption {
+        type = remoteExecutionAffinity;
+        default = { };
+      };
+    };
+  };
+
   slurmPartition = submodule {
     options = {
       nodes = mkOption {
@@ -1582,6 +1678,11 @@ let
           };
         });
         default = null;
+      };
+      remote_execution = mkOption {
+        type = nullOr clusterRemoteExecution;
+        default = null;
+        description = "Buildbarn remote execution service of the cluster.";
       };
       labels = mkOption {
         type = attrsOf str;

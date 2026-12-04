@@ -1,0 +1,497 @@
+{
+  config,
+  lib,
+  pkgs,
+  host ? null,
+  cluster ? null,
+  ...
+}:
+let
+  inherit (lib) mkIf mkOption types;
+
+  cfg = config.services.cluster-buildbarn;
+  ports = import ../../lib/buildbarn-ports.nix;
+  exporterPorts = import ../../lib/exporter-ports.nix;
+  hardware = import ../../lib/hardware.nix;
+  buildbarn = import ./config.nix { inherit lib; };
+  packages = pkgs.callPackage ./packages.nix { };
+
+  clusterId =
+    if host == null || cluster == null then null else cluster.hostToCluster.${host.id} or null;
+  remoteExecution =
+    if clusterId == null then null else cluster.clusters.${clusterId}.remote_execution or null;
+  workerSpec = if host == null then null else host.remote_execution_worker or null;
+  affinityWorkers =
+    if remoteExecution == null then
+      { }
+    else
+      lib.filterAttrs (
+        hid: h:
+        (cluster.hostToCluster.${hid} or null) == clusterId
+        && (h.remote_execution_worker or null) != null
+        && h.remote_execution_worker.affinity
+      ) cluster.hosts;
+  fromInventory = default: value: if remoteExecution == null then default else value;
+
+  stateDirectory = "/var/lib/buildbarn";
+  storageDirectory = "${stateDirectory}/storage";
+  workerDirectory = "${stateDirectory}/worker";
+  runnerSocket = "${workerDirectory}/runner.sock";
+  homesFile = "${stateDirectory}/router/homes.json";
+  impermanenceEnabled = host != null && (host.impermanence.enable or false);
+
+  anyRole = cfg.storage.enable || cfg.frontend.enable || cfg.scheduler.enable || cfg.worker.enable;
+  toolchainsByImage = lib.mapAttrs' (
+    name: storePath: lib.nameValuePair (buildbarn.imageOf name storePath) storePath
+  ) cfg.toolchains;
+
+  writeConfig = name: value: pkgs.writeText "buildbarn-${name}.json" (builtins.toJSON value);
+
+  service =
+    {
+      description,
+      command,
+      after ? [ ],
+      requires ? [ ],
+      wants ? [ ],
+      serviceConfig ? { },
+    }:
+    {
+      inherit description requires;
+      after = [ "network-online.target" ] ++ after;
+      wants = [ "network-online.target" ] ++ wants;
+      wantedBy = [ "multi-user.target" ];
+      serviceConfig = {
+        ExecStart = command;
+        User = "buildbarn";
+        Group = "buildbarn";
+        Slice = "buildbarn.slice";
+        Restart = "always";
+        RestartSec = 5;
+        LimitNOFILE = 1048576;
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        ProtectHome = true;
+      }
+      // serviceConfig;
+    };
+
+  persistedDirectory = directory: {
+    inherit directory;
+    user = "buildbarn";
+    group = "buildbarn";
+    mode = "0700";
+  };
+in
+{
+  options.services.cluster-buildbarn = {
+    storageHosts = mkOption {
+      type = types.listOf types.str;
+      default = fromInventory [ ] remoteExecution.storage;
+      description = "Hosts that run bb_storage. With two hosts, each blob is on both.";
+    };
+
+    schedulerHost = mkOption {
+      type = types.nullOr types.str;
+      default = fromInventory null remoteExecution.scheduler;
+      description = "Host that runs bb_scheduler and the affinity router.";
+    };
+
+    toolchains = mkOption {
+      type = types.attrsOf types.str;
+      default = { };
+      description = ''
+        Execution environments of the workers, as name to store path. The
+        toolchains of the inventory are added to these.
+      '';
+    };
+
+    images = mkOption {
+      type = types.attrsOf types.str;
+      readOnly = true;
+      default = lib.mapAttrs (name: storePath: buildbarn.imageOf name storePath) cfg.toolchains;
+      description = ''
+        Value of the container-image platform property that selects each
+        toolchain. Clients put it in the platform properties of their actions.
+      '';
+    };
+
+    affinityStateDirectory = mkOption {
+      type = types.str;
+      readOnly = true;
+      default = "${stateDirectory}/affinity";
+      description = ''
+        Directory on the workers where affinity actions keep their state, for
+        example the root of rustc incremental directories.
+      '';
+    };
+
+    cpuWeight = mkOption {
+      type = types.ints.between 1 10000;
+      default = 100;
+      description = "CPU weight of buildbarn.slice against system.slice and user.slice.";
+    };
+
+    persistentRoot = mkOption {
+      type = types.str;
+      default = "/persist/system";
+      description = "Impermanence root that keeps the CAS, the router state and the affinity state.";
+    };
+
+    openFirewall = mkOption {
+      type = types.bool;
+      default = false;
+      description = ''
+        Open the service ports on every interface. Inventory clusters open
+        them on the tailnet through network.services instead.
+      '';
+    };
+
+    frontend.enable = mkOption {
+      type = types.bool;
+      default = remoteExecution != null;
+      description = "Run a stateless frontend on port ${toString ports.frontend} for clients on this host.";
+    };
+
+    storage = {
+      enable = mkOption {
+        type = types.bool;
+        default = host != null && lib.elem host.id cfg.storageHosts;
+        description = "Run bb_storage with a local CAS and action cache.";
+      };
+      sizeGiB = mkOption {
+        type = types.ints.positive;
+        default = fromInventory 64 remoteExecution.storage_size_gib;
+        description = "Size of the CAS.";
+      };
+    };
+
+    scheduler = {
+      enable = mkOption {
+        type = types.bool;
+        default = host != null && cfg.schedulerHost == host.id;
+        description = "Run bb_scheduler and the affinity router.";
+      };
+      affinityHosts = mkOption {
+        type = types.attrsOf types.ints.positive;
+        default = lib.mapAttrs (_: h: hardware.logicalCpus h.hardware) affinityWorkers;
+        description = "Worker hosts that take affinity actions, with their logical CPU count.";
+      };
+      moveAbove = mkOption {
+        type = types.number;
+        default = fromInventory 1.5 remoteExecution.affinity.move_above;
+        description = "Load per thread above which an affinity key may move to another host.";
+      };
+      moveBelow = mkOption {
+        type = types.number;
+        default = fromInventory 0.5 remoteExecution.affinity.move_below;
+        description = "Load per thread below which a host may take a moved affinity key.";
+      };
+    };
+
+    worker = {
+      enable = mkOption {
+        type = types.bool;
+        default = workerSpec != null;
+        description = "Run bb_worker and bb_runner.";
+      };
+      name = mkOption {
+        type = types.str;
+        default = if host == null then config.networking.hostName else host.id;
+        description = ''
+          Value of the host platform property of affinity actions on this
+          worker. The router also uses it as the address of the worker's
+          node_exporter.
+        '';
+      };
+      slots = mkOption {
+        type = types.ints.positive;
+        default =
+          if workerSpec != null && workerSpec.slots != null then
+            workerSpec.slots
+          else if host != null then
+            hardware.logicalCpus host.hardware
+          else
+            1;
+        description = "Actions that run at the same time on each toolchain.";
+      };
+      cacheGiB = mkOption {
+        type = types.ints.positive;
+        default = if workerSpec == null then 8 else workerSpec.cache_gib;
+        description = "Size of the local cache of action input files.";
+      };
+      affinity = {
+        enable = mkOption {
+          type = types.bool;
+          default = workerSpec != null && workerSpec.affinity;
+          description = "Take affinity actions, which keep state on this host.";
+        };
+        slots = mkOption {
+          type = types.ints.positive;
+          default = fromInventory 2 remoteExecution.affinity.slots_per_worker;
+          description = "Affinity actions that run at the same time on each toolchain.";
+        };
+        stateMaxAgeDays = mkOption {
+          type = types.ints.positive;
+          default = fromInventory 14 remoteExecution.affinity.state_max_age_days;
+          description = "Days after which affinity state that no action used is deleted.";
+        };
+      };
+    };
+  };
+
+  config = lib.mkMerge [
+    {
+      services.cluster-buildbarn.toolchains = lib.mkIf (remoteExecution != null) (
+        lib.mapAttrs (_: t: t.store_path) remoteExecution.toolchains
+      );
+
+      assertions = [
+        {
+          assertion =
+            remoteExecution == null
+            || !cfg.scheduler.enable
+            || (
+              (config.cluster.services.buildbarn-scheduler.port or null) == ports.schedulerClients
+              && (config.cluster.services.buildbarn-scheduler-workers.port or null) == ports.schedulerWorkers
+            );
+          message = "The scheduler host needs the cluster services buildbarn-scheduler (port ${toString ports.schedulerClients}) and buildbarn-scheduler-workers (port ${toString ports.schedulerWorkers}).";
+        }
+        {
+          assertion =
+            remoteExecution == null
+            || !cfg.storage.enable
+            || (config.cluster.services.buildbarn-storage.port or null) == ports.storage;
+          message = "Storage hosts need the cluster service buildbarn-storage (port ${toString ports.storage}).";
+        }
+        {
+          assertion = !anyRole || (cfg.schedulerHost != null && cfg.storageHosts != [ ]);
+          message = "services.cluster-buildbarn needs schedulerHost and storageHosts.";
+        }
+        {
+          assertion = lib.length cfg.storageHosts <= 2;
+          message = "services.cluster-buildbarn.storageHosts lists more than two hosts; Buildbarn mirrors at most two.";
+        }
+        {
+          assertion = !cfg.worker.enable || cfg.toolchains != { };
+          message = "services.cluster-buildbarn.worker needs at least one toolchain.";
+        }
+        {
+          assertion = !cfg.scheduler.enable || cfg.frontend.enable;
+          message = "services.cluster-buildbarn.scheduler needs the frontend on the same host: the router reads commands through it.";
+        }
+        {
+          assertion = !cfg.scheduler.enable || cfg.scheduler.affinityHosts != { };
+          message = "services.cluster-buildbarn.scheduler needs at least one worker host in affinityHosts.";
+        }
+        {
+          assertion = cfg.scheduler.moveBelow < cfg.scheduler.moveAbove;
+          message = "services.cluster-buildbarn.scheduler.moveBelow must be lower than moveAbove.";
+        }
+      ];
+    }
+
+    (mkIf anyRole (
+      {
+        users.users.buildbarn = {
+          isSystemUser = true;
+          group = "buildbarn";
+          description = "Buildbarn";
+        };
+        users.groups.buildbarn = { };
+
+        systemd.slices.buildbarn = {
+          description = "Buildbarn";
+          sliceConfig.CPUWeight = cfg.cpuWeight;
+        };
+
+        environment.etc."buildbarn/images.json".text = builtins.toJSON cfg.images;
+
+        networking.firewall.allowedTCPPorts = lib.mkIf cfg.openFirewall (
+          lib.optional cfg.storage.enable ports.storage
+          ++ lib.optional cfg.frontend.enable ports.frontend
+          ++ lib.optionals cfg.scheduler.enable [
+            ports.schedulerClients
+            ports.schedulerWorkers
+          ]
+        );
+      }
+      // lib.optionalAttrs impermanenceEnabled {
+        environment.persistence.${cfg.persistentRoot}.directories =
+          lib.optional cfg.storage.enable (persistedDirectory storageDirectory)
+          ++ lib.optional cfg.scheduler.enable (persistedDirectory (dirOf homesFile))
+          ++ lib.optional cfg.worker.affinity.enable (persistedDirectory cfg.affinityStateDirectory);
+      }
+    ))
+
+    (mkIf cfg.storage.enable {
+      systemd.services.buildbarn-storage = service {
+        description = "Buildbarn storage";
+        command = "${packages.storage}/bin/bb_storage ${
+          writeConfig "storage" (
+            buildbarn.storage {
+              directory = storageDirectory;
+              inherit (cfg.storage) sizeGiB;
+            }
+          )
+        }";
+        serviceConfig = {
+          # systemd gives the service user only the innermost directory of each entry.
+          StateDirectory = [
+            "buildbarn/storage"
+          ]
+          ++ lib.concatMap (store: [
+            "buildbarn/storage/${store}"
+            "buildbarn/storage/${store}/persistent_state"
+          ]) buildbarn.storeDirectories;
+          StateDirectoryMode = "0700";
+        };
+      };
+    })
+
+    (mkIf cfg.frontend.enable {
+      systemd.services.buildbarn-frontend = service {
+        description = "Buildbarn frontend";
+        command = "${packages.storage}/bin/bb_storage ${
+          writeConfig "frontend" (
+            buildbarn.frontend {
+              inherit (cfg) storageHosts schedulerHost;
+            }
+          )
+        }";
+      };
+    })
+
+    (mkIf cfg.scheduler.enable {
+      systemd.services = {
+        buildbarn-scheduler = service {
+          description = "Buildbarn scheduler";
+          command = "${packages.remoteExecution}/bin/bb_scheduler ${
+            writeConfig "scheduler" (buildbarn.scheduler { inherit (cfg) storageHosts; })
+          }";
+          after = [ "buildbarn-router.service" ];
+          wants = [ "buildbarn-router.service" ];
+        };
+
+        buildbarn-router = service {
+          description = "Buildbarn affinity router";
+          command = lib.escapeShellArgs [
+            (lib.getExe packages.affinityRouter)
+            "-listen"
+            "127.0.0.1:${toString ports.router}"
+            "-cas"
+            "127.0.0.1:${toString ports.frontend}"
+            "-hosts"
+            (lib.concatStringsSep "," (
+              lib.mapAttrsToList (name: threads: "${name}=${toString threads}") cfg.scheduler.affinityHosts
+            ))
+            "-exporter-port"
+            (toString exporterPorts.node)
+            "-state"
+            homesFile
+            "-move-above"
+            (toString cfg.scheduler.moveAbove)
+            "-move-below"
+            (toString cfg.scheduler.moveBelow)
+          ];
+          after = [ "buildbarn-frontend.service" ];
+          serviceConfig.StateDirectory = "buildbarn/router";
+        };
+      };
+    })
+
+    (mkIf cfg.worker.enable {
+      systemd.services = {
+        buildbarn-toolchains = {
+          description = "Realise Buildbarn toolchains";
+          after = [ "network-online.target" ];
+          wants = [ "network-online.target" ];
+          wantedBy = [ "multi-user.target" ];
+          path = [ config.nix.package ];
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            StateDirectory = "buildbarn/toolchains";
+          };
+          script = lib.concatStrings (
+            lib.mapAttrsToList (name: storePath: ''
+              nix-store --realise ${lib.escapeShellArg storePath} \
+                --add-root ${lib.escapeShellArg "${stateDirectory}/toolchains/${name}"} >/dev/null
+            '') cfg.toolchains
+          );
+        };
+
+        buildbarn-runner = service {
+          description = "Buildbarn runner";
+          command = "${packages.remoteExecution}/bin/bb_runner ${
+            writeConfig "runner" (
+              buildbarn.runner {
+                directory = workerDirectory;
+                inherit runnerSocket;
+              }
+            )
+          }";
+          after = [ "buildbarn-toolchains.service" ];
+          requires = [ "buildbarn-toolchains.service" ];
+          serviceConfig = {
+            ExecStartPre = "${pkgs.coreutils}/bin/rm -f ${runnerSocket}";
+            StateDirectory = [
+              "buildbarn/worker"
+              "buildbarn/worker/build"
+              "buildbarn/affinity"
+            ];
+          };
+        };
+
+        buildbarn-worker = service {
+          description = "Buildbarn worker";
+          command = "${packages.remoteExecution}/bin/bb_worker ${
+            writeConfig "worker" (
+              buildbarn.worker {
+                inherit (cfg) storageHosts schedulerHost;
+                inherit runnerSocket;
+                images = toolchainsByImage;
+                directory = workerDirectory;
+                workerName = cfg.worker.name;
+                inherit (cfg.worker) slots cacheGiB;
+                affinitySlots = if cfg.worker.affinity.enable then cfg.worker.affinity.slots else 0;
+              }
+            )
+          }";
+          after = [ "buildbarn-runner.service" ];
+          requires = [ "buildbarn-runner.service" ];
+          serviceConfig = {
+            ExecStartPre = "${pkgs.findutils}/bin/find ${workerDirectory}/build -mindepth 1 -delete";
+            StateDirectory = [
+              "buildbarn/worker"
+              "buildbarn/worker/build"
+              "buildbarn/worker/cache"
+            ];
+          };
+        };
+
+        buildbarn-affinity-gc = mkIf cfg.worker.affinity.enable {
+          description = "Delete Buildbarn affinity state that no action used";
+          serviceConfig = {
+            Type = "oneshot";
+            User = "buildbarn";
+            Group = "buildbarn";
+          };
+          script = ''
+            find ${cfg.affinityStateDirectory} -mindepth 1 -type f -mtime +${toString cfg.worker.affinity.stateMaxAgeDays} -delete
+            find ${cfg.affinityStateDirectory} -mindepth 1 -type d -empty -delete
+          '';
+        };
+      };
+
+      systemd.timers.buildbarn-affinity-gc = mkIf cfg.worker.affinity.enable {
+        wantedBy = [ "timers.target" ];
+        timerConfig = {
+          OnCalendar = "daily";
+          Persistent = true;
+          RandomizedDelaySec = "1h";
+        };
+      };
+    })
+  ];
+}
