@@ -59,12 +59,12 @@ let
     }
   '';
 
-  mkHost = id: ''
+  mkHost = id: state: ''
     {
       id = "${id}";
       deployment_roles = [ "compute-role" ];
       topology_roles = [ "compute" ];
-      state = "provisioned";
+      state = "${state}";
       location.kind = "workstation";
       ownership = {
         class = "personal";
@@ -102,8 +102,9 @@ let
         modules = [ ];
       }
     '';
-    "hosts/lab/h-open.nix" = mkHost "h-open";
-    "hosts/lab/h-scoped.nix" = mkHost "h-scoped";
+    "hosts/lab/h-open.nix" = mkHost "h-open" "provisioned";
+    "hosts/lab/h-scoped.nix" = mkHost "h-scoped" "provisioned";
+    "hosts/lab/h-retired.nix" = mkHost "h-retired" "retired";
     "clusters/c-test.nix" = ''
       {
         id = "c-test";
@@ -127,6 +128,23 @@ let
         ];
       }
     '';
+    "clusters/c-retired.nix" = ''
+      {
+        id = "c-retired";
+        state = "retired";
+        ownership = {
+          class = "personal";
+          owner = "u-all";
+        };
+        members.hosts = [ "h-retired" ];
+        access.users = [
+          {
+            user = "u-all";
+            unix_tier = "standard";
+          }
+        ];
+      }
+    '';
   };
 
   intent = loadIntent root;
@@ -144,6 +162,7 @@ let
       lib.elem "u-all@h-open" accountPairs && lib.elem "u-all@h-scoped" accountPairs;
     scoped-user-lands-on-its-allowed-host = lib.elem "u-scoped@h-scoped" accountPairs;
     scoped-user-is-absent-from-other-hosts = !lib.elem "u-scoped@h-open" accountPairs;
+    retired-host-has-no-grants = !lib.elem "u-all@h-retired" accountPairs;
     grant-set-matches-cluster-users-materialisation = accountPairs == expectedPairs;
   };
 

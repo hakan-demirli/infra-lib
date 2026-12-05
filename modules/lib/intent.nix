@@ -43,23 +43,19 @@ let
     deployPlan = 5102;
     metricsQuery = 8428;
   };
-  adminClientHosts = filter (
+  isRetiredHost =
     h:
-    elem "admin-client" (h.topology_roles or [ ])
-    && !(elem h.state [
+    elem h.state [
       "retired"
       "decommissioned"
-    ])
-  ) (attrValues hosts);
+    ];
+  liveHostIds = attrNames (filterAttrs (_: h: !isRetiredHost h) hosts);
+  adminClientHosts = filter (h: elem "admin-client" (h.topology_roles or [ ]) && !isRetiredHost h) (
+    attrValues hosts
+  );
   hasAdminClients = adminClientHosts != [ ];
   exporterPortMap = import ./exporter-ports.nix;
-  isMonitoredHost =
-    h:
-    (h.monitoring.enabled or true)
-    && !(elem h.state [
-      "retired"
-      "decommissioned"
-    ]);
+  isMonitoredHost = h: (h.monitoring.enabled or true) && !isRetiredHost h;
   monitoredHosts = filter isMonitoredHost (attrValues hosts);
   buildbarnMonitoring = import ./buildbarn-monitoring.nix { inherit lib; };
   monitoringPorts = unique (
@@ -495,7 +491,7 @@ let
           }) entry.grants
         ) (accounts.onHost inventory hid)
       )
-    ) (attrNames hosts)
+    ) liveHostIds
   );
 
   tierRootGrants =
@@ -534,7 +530,7 @@ let
           }) uids
         ) per
       )
-    ) (attrNames hosts)
+    ) liveHostIds
   );
 
   validTrustGrants = filter (g: !g.archived && users ? ${g.user}) trustGrants;
