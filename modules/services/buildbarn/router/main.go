@@ -52,6 +52,7 @@ type router struct {
 	cas          remoteexecution.ContentAddressableStorageClient
 	hosts        []workerHost
 	exporterPort int
+	domain       string
 	statePath    string
 	moveAbove    float64
 	moveBelow    float64
@@ -188,7 +189,11 @@ func (r *router) load(name string) float64 {
 		if h.name != name {
 			continue
 		}
-		load, err := r.scrapeLoad1(fmt.Sprintf("http://%s:%d/metrics", name, r.exporterPort))
+		address := name
+		if r.domain != "" {
+			address += "." + r.domain
+		}
+		load, err := r.scrapeLoad1(fmt.Sprintf("http://%s:%d/metrics", address, r.exporterPort))
 		if err != nil {
 			log.Printf("load of %s: %v", name, err)
 			break
@@ -254,6 +259,7 @@ func main() {
 	casAddress := flag.String("cas", "127.0.0.1:8980", "REv2 CAS address")
 	hostSpec := flag.String("hosts", "", "worker hosts that keep affinity state, as name=threads,...")
 	exporterPort := flag.Int("exporter-port", 9100, "node_exporter port on each worker host")
+	domain := flag.String("domain", "", "DNS suffix of the worker host names")
 	statePath := flag.String("state", "", "file that keeps the affinity homes")
 	moveAbove := flag.Float64("move-above", 1.5, "load per thread above which a home may move")
 	moveBelow := flag.Float64("move-below", 0.5, "load per thread below which a host may take a moved home")
@@ -278,6 +284,7 @@ func main() {
 		cas:          remoteexecution.NewContentAddressableStorageClient(conn),
 		hosts:        hosts,
 		exporterPort: *exporterPort,
+		domain:       *domain,
 		statePath:    *statePath,
 		moveAbove:    *moveAbove,
 		moveBelow:    *moveBelow,

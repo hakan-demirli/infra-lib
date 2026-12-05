@@ -45,6 +45,9 @@ let
     name: storePath: lib.nameValuePair (buildbarn.imageOf name storePath) storePath
   ) cfg.toolchains;
 
+  address = host: if cfg.domain == null then host else "${host}.${cfg.domain}";
+  storageAddresses = map address cfg.storageHosts;
+
   writeConfig = name: value: pkgs.writeText "buildbarn-${name}.json" (builtins.toJSON value);
 
   service =
@@ -130,6 +133,20 @@ in
       type = types.ints.between 1 10000;
       default = 100;
       description = "CPU weight of buildbarn.slice against system.slice and user.slice.";
+    };
+
+    domain = mkOption {
+      type = types.nullOr types.str;
+      default =
+        let
+          loginServerHost = config.services.tailscale.loginServerHost or null;
+        in
+        if loginServerHost == null then null else "ts.${loginServerHost}";
+      description = ''
+        DNS suffix of the host names in the service addresses. Hosts then
+        reach each other on the tailnet, which is the only network where
+        the service ports are open.
+      '';
     };
 
     persistentRoot = mkOption {
@@ -357,7 +374,8 @@ in
         command = "${packages.storage}/bin/bb_storage ${
           writeConfig "frontend" (
             buildbarn.frontend {
-              inherit (cfg) storageHosts schedulerHost;
+              storageHosts = storageAddresses;
+              schedulerHost = address cfg.schedulerHost;
             }
           )
         }";
@@ -369,7 +387,7 @@ in
         buildbarn-scheduler = service {
           description = "Buildbarn scheduler";
           command = "${packages.remoteExecution}/bin/bb_scheduler ${
-            writeConfig "scheduler" (buildbarn.scheduler { inherit (cfg) storageHosts; })
+            writeConfig "scheduler" (buildbarn.scheduler { storageHosts = storageAddresses; })
           }";
           after = [ "buildbarn-router.service" ];
           wants = [ "buildbarn-router.service" ];
@@ -387,6 +405,8 @@ in
             (lib.concatStringsSep "," (
               lib.mapAttrsToList (name: threads: "${name}=${toString threads}") cfg.scheduler.affinityHosts
             ))
+            "-domain"
+            (if cfg.domain == null then "" else cfg.domain)
             "-exporter-port"
             (toString exporterPorts.node)
             "-state"
@@ -450,7 +470,8 @@ in
           command = "${packages.remoteExecution}/bin/bb_worker ${
             writeConfig "worker" (
               buildbarn.worker {
-                inherit (cfg) storageHosts schedulerHost;
+                storageHosts = storageAddresses;
+                schedulerHost = address cfg.schedulerHost;
                 inherit runnerSocket;
                 images = toolchainsByImage;
                 directory = workerDirectory;
