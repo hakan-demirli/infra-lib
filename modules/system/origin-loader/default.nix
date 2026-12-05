@@ -22,6 +22,12 @@ in
       :${name}:B::::origin_loader:
     '';
 
+    systemd.additionalUpstreamSystemUnits = lib.mkIf (config.boot.binfmt.registrations == { }) [
+      "proc-sys-fs-binfmt_misc.automount"
+      "proc-sys-fs-binfmt_misc.mount"
+      "systemd-binfmt.service"
+    ];
+
     systemd.services = {
       ${name} = {
         description = "Load the binfmt_misc handler that resolves $ORIGIN in the ELF interpreter";
