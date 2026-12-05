@@ -315,11 +315,9 @@ let
       ]
       && !lib.elem 8096 jellyfin.networking.firewall.allowedTCPPorts
       && !hasFailure "tailnetOnlyTCPPorts" jellyfin;
-    buildbarn-keeps-etc-on-impermanent-hosts =
-      buildbarnImpermanent.environment.etc ? "buildbarn/images.json"
-      && lib.any (
-        d: d.directory == "/var/lib/buildbarn/storage"
-      ) buildbarnImpermanent.environment.persistence."/persist/system".directories;
+    buildbarn-persists-storage-on-impermanent-hosts = lib.any (
+      d: d.directory == "/var/lib/buildbarn/storage"
+    ) buildbarnImpermanent.environment.persistence."/persist/system".directories;
     reverse-ssh-server-public-by-default =
       lib.elem 42001 (reverseSsh false).networking.firewall.allowedTCPPorts
       && !lib.elem 42001 (tailnetPortsOf (reverseSsh false));

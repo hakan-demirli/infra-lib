@@ -15,7 +15,6 @@ let
   date = strMatching "^[0-9]{4}-[0-9]{2}-[0-9]{2}$";
   tailnetTag = strMatching "^tag:[a-z0-9][a-z0-9-]*$";
   diskById = strMatching "^/dev/disk/by-id/[^/]+$";
-  storePath = strMatching "^/nix/store/[0-9a-df-np-sv-z]{32}-[^/]+$";
 
   memberRole = enum [
     "admin"
@@ -678,7 +677,7 @@ let
       slots = mkOption {
         type = nullOr ints.positive;
         default = null;
-        description = "Actions that run at the same time on each toolchain. Null uses the logical CPU count.";
+        description = "Actions that run at the same time on this worker. Null uses the logical CPU count.";
       };
       cache_gib = mkOption {
         type = ints.positive;
@@ -1360,17 +1359,6 @@ let
     };
   };
 
-  remoteExecutionToolchain = submodule {
-    options.store_path = mkOption {
-      type = storePath;
-      description = ''
-        Store path whose bin directory is the PATH of actions that use the
-        toolchain. Workers realise it from their substituters before they
-        start, so it must be in a binary cache that they trust.
-      '';
-    };
-  };
-
   remoteExecutionAffinity = submodule {
     options = {
       slots_per_worker = mkOption {
@@ -1410,15 +1398,6 @@ let
         type = ints.positive;
         default = 64;
         description = "Size of the CAS on each storage host.";
-      };
-      toolchains = mkOption {
-        type = attrsOf remoteExecutionToolchain;
-        default = { };
-        description = ''
-          Pinned execution environments of the workers, for toolchains that
-          the fleet does not build itself. An action selects one with the
-          platform property container-image=<name>@<store path hash>.
-        '';
       };
       affinity = mkOption {
         type = remoteExecutionAffinity;

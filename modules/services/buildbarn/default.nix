@@ -36,19 +36,23 @@ let
   stateDirectory = "/var/lib/buildbarn";
   storageDirectory = "${stateDirectory}/storage";
   workerDirectory = "${stateDirectory}/worker";
-  runnerSocket = "${workerDirectory}/runner.sock";
+  runnerRuntimeDirectory = "buildbarn-runner";
+  runnerSocket = "/run/${runnerRuntimeDirectory}/runner.sock";
   homesFile = "${stateDirectory}/router/homes.json";
   impermanenceEnabled = host != null && (host.impermanence.enable or false);
 
   anyRole = cfg.storage.enable || cfg.frontend.enable || cfg.scheduler.enable || cfg.worker.enable;
-  toolchainsByImage = lib.mapAttrs' (
-    name: storePath: lib.nameValuePair (buildbarn.imageOf name storePath) storePath
-  ) cfg.toolchains;
 
   address = host: if cfg.domain == null then host else "${host}.${cfg.domain}";
   storageAddresses = map address cfg.storageHosts;
 
   writeConfig = name: value: pkgs.writeText "buildbarn-${name}.json" (builtins.toJSON value);
+  runnerConfig = writeConfig "runner" (
+    buildbarn.runner {
+      directory = workerDirectory;
+      inherit runnerSocket;
+    }
+  );
 
   service =
     {
@@ -98,25 +102,6 @@ in
       type = types.nullOr types.str;
       default = fromInventory null remoteExecution.scheduler;
       description = "Host that runs bb_scheduler and the affinity router.";
-    };
-
-    toolchains = mkOption {
-      type = types.attrsOf types.str;
-      default = { };
-      description = ''
-        Execution environments of the workers, as name to store path. The
-        toolchains of the inventory are added to these.
-      '';
-    };
-
-    images = mkOption {
-      type = types.attrsOf types.str;
-      readOnly = true;
-      default = lib.mapAttrs (name: storePath: buildbarn.imageOf name storePath) cfg.toolchains;
-      description = ''
-        Value of the container-image platform property that selects each
-        toolchain. Clients put it in the platform properties of their actions.
-      '';
     };
 
     affinityStateDirectory = mkOption {
@@ -230,7 +215,7 @@ in
             hardware.logicalCpus host.hardware
           else
             1;
-        description = "Actions that run at the same time on each toolchain.";
+        description = "Actions that run at the same time on this worker.";
       };
       cacheGiB = mkOption {
         type = types.ints.positive;
@@ -246,7 +231,7 @@ in
         slots = mkOption {
           type = types.ints.positive;
           default = fromInventory 2 remoteExecution.affinity.slots_per_worker;
-          description = "Affinity actions that run at the same time on each toolchain.";
+          description = "Affinity actions that run at the same time on this worker.";
         };
         stateMaxAgeDays = mkOption {
           type = types.ints.positive;
@@ -257,12 +242,10 @@ in
     };
   };
 
+  imports = [ ../../system/origin-loader ];
+
   config = lib.mkMerge [
     {
-      services.cluster-buildbarn.toolchains = lib.mkIf (remoteExecution != null) (
-        lib.mapAttrs (_: t: t.store_path) remoteExecution.toolchains
-      );
-
       assertions = [
         {
           assertion =
@@ -288,10 +271,6 @@ in
         {
           assertion = lib.length cfg.storageHosts <= 2;
           message = "services.cluster-buildbarn.storageHosts lists more than two hosts; Buildbarn mirrors at most two.";
-        }
-        {
-          assertion = !cfg.worker.enable || cfg.toolchains != { };
-          message = "services.cluster-buildbarn.worker needs at least one toolchain.";
         }
         {
           assertion = !cfg.scheduler.enable || cfg.frontend.enable;
@@ -323,8 +302,6 @@ in
             sliceConfig.CPUWeight = cfg.cpuWeight;
           };
 
-          environment.etc."buildbarn/images.json".text = builtins.toJSON cfg.images;
-
           networking.firewall.allowedTCPPorts = lib.mkIf cfg.openFirewall (
             lib.optional cfg.storage.enable ports.storage
             ++ lib.optional cfg.frontend.enable ports.frontend
@@ -355,7 +332,6 @@ in
           )
         }";
         serviceConfig = {
-          # systemd gives the service user only the innermost directory of each entry.
           StateDirectory = [
             "buildbarn/storage"
           ]
@@ -423,40 +399,21 @@ in
     })
 
     (mkIf cfg.worker.enable {
-      systemd.services = {
-        buildbarn-toolchains = {
-          description = "Realise Buildbarn toolchains";
-          after = [ "network-online.target" ];
-          wants = [ "network-online.target" ];
-          wantedBy = [ "multi-user.target" ];
-          path = [ config.nix.package ];
-          serviceConfig = {
-            Type = "oneshot";
-            RemainAfterExit = true;
-            StateDirectory = "buildbarn/toolchains";
-          };
-          script = lib.concatStrings (
-            lib.mapAttrsToList (name: storePath: ''
-              nix-store --realise ${lib.escapeShellArg storePath} \
-                --add-root ${lib.escapeShellArg "${stateDirectory}/toolchains/${name}"} >/dev/null
-            '') cfg.toolchains
-          );
-        };
+      system.originLoader.enable = true;
 
+      systemd.services = {
         buildbarn-runner = service {
           description = "Buildbarn runner";
-          command = "${packages.remoteExecution}/bin/bb_runner ${
-            writeConfig "runner" (
-              buildbarn.runner {
-                directory = workerDirectory;
-                inherit runnerSocket;
-              }
-            )
-          }";
-          after = [ "buildbarn-toolchains.service" ];
-          requires = [ "buildbarn-toolchains.service" ];
+          command = "${packages.remoteExecution}/bin/bb_runner ${runnerConfig}";
+          after = [ "origin-loader.service" ];
+          requires = [ "origin-loader.service" ];
           serviceConfig = {
-            ExecStartPre = "${pkgs.coreutils}/bin/rm -f ${runnerSocket}";
+            RuntimeDirectory = runnerRuntimeDirectory;
+            TemporaryFileSystem = "/nix/store:ro";
+            BindReadOnlyPaths = [
+              "${packages.remoteExecution}"
+              "${runnerConfig}"
+            ];
             StateDirectory = [
               "buildbarn/worker"
               "buildbarn/worker/build"
@@ -473,7 +430,6 @@ in
                 storageHosts = storageAddresses;
                 schedulerHost = address cfg.schedulerHost;
                 inherit runnerSocket;
-                images = toolchainsByImage;
                 directory = workerDirectory;
                 workerName = cfg.worker.name;
                 inherit (cfg.worker) slots cacheGiB;

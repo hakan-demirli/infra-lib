@@ -2,16 +2,14 @@
 let
   inherit (pkgs) lib;
 
-  buildbarn = import ../../../services/buildbarn/config.nix { inherit lib; };
-
-  toolchain = pkgs.buildEnv {
-    name = "buildbarn-test-toolchain";
-    paths = [
+  toolchain = import ../../../lib/relocated-closure {
+    inherit pkgs;
+    name = "buildbarn-test";
+    roots = [
       pkgs.bash
       pkgs.coreutils
     ];
   };
-  image = buildbarn.imageOf "test" (toString toolchain);
 
   project = pkgs.runCommand "buildbarn-test-project" { } ''
     mkdir -p $out/toolchains $out/platforms $out/none
@@ -50,11 +48,55 @@ let
     EOF
 
     cat > $out/toolchains/BUCK <<'EOF'
-    load("@prelude//toolchains:genrule.bzl", "system_genrule_toolchain")
+    load("@root//:defs.bzl", "nix_closure")
 
-    system_genrule_toolchain(
-        name = "genrule",
+    nix_closure(
+        name = "closure",
+        path = "${toolchain}",
         visibility = ["PUBLIC"],
+    )
+    EOF
+
+    cat > $out/defs.bzl <<'EOF'
+    def _nix_closure_impl(ctx):
+        tree = ctx.actions.declare_output("closure", dir = True)
+        ctx.actions.run(
+            cmd_args("sh", "-c", 'cp -a "$1/." "$2" && chmod -R u+w "$2"', "--", ctx.attrs.path, tree.as_output()),
+            category = "nix_closure",
+            local_only = True,
+        )
+        return [DefaultInfo(default_output = tree)]
+
+    nix_closure = rule(
+        impl = _nix_closure_impl,
+        attrs = {"path": attrs.string()},
+    )
+
+    def _host_name_impl(ctx):
+        closure = ctx.attrs.closure[DefaultInfo].default_outputs[0]
+        out = ctx.actions.declare_output("host")
+        ctx.actions.run(
+            cmd_args(
+                closure.project("${toolchain.locate pkgs.bash}/bin/bash"),
+                "-c",
+                '"$1" -n > "$2"',
+                "--",
+                closure.project("${toolchain.locate pkgs.coreutils}/bin/uname"),
+                out.as_output(),
+                hidden = closure,
+            ),
+            env = ctx.attrs.env,
+            category = "host_name",
+            identifier = ctx.label.name,
+        )
+        return [DefaultInfo(default_output = out)]
+
+    host_name = rule(
+        impl = _host_name_impl,
+        attrs = {
+            "closure": attrs.dep(default = "toolchains//:closure"),
+            "env": attrs.dict(attrs.string(), attrs.string(), default = {}),
+        },
     )
     EOF
 
@@ -83,10 +125,7 @@ let
                 local_enabled = True,
                 remote_enabled = True,
                 use_limited_hybrid = False,
-                remote_execution_properties = {
-                    "OSFamily": "linux",
-                    "container-image": "${image}",
-                },
+                remote_execution_properties = {"OSFamily": "linux"},
                 remote_execution_use_case = "buck2-default",
                 remote_output_paths = "output_paths",
             ),
@@ -111,23 +150,17 @@ let
     EOF
 
     cat > $out/BUCK <<'EOF'
+    load(":defs.bzl", "host_name")
+
     [
-        genrule(
+        host_name(
             name = name,
-            out = "host",
-            cmd = "echo {} >/dev/null; uname -n > $OUT".format(name),
             env = {"BUILDBARN_AFFINITY_KEY": "agent/crate"},
-            remote = True,
         )
         for name in ["first", "second", "third"]
     ]
 
-    genrule(
-        name = "plain",
-        out = "host",
-        cmd = "uname -n > $OUT",
-        remote = True,
-    )
+    host_name(name = "plain")
     EOF
   '';
 
@@ -139,7 +172,6 @@ let
         "worker1"
         "worker2"
       ];
-      toolchains.test = toString toolchain;
       frontend.enable = true;
       storage.sizeGiB = 1;
       openFirewall = true;
@@ -149,6 +181,7 @@ let
 
   worker = {
     imports = [ common ];
+    boot.kernelPackages = pkgs.linuxPackages_latest;
     services.cluster-buildbarn = {
       storage.enable = true;
       worker = {
@@ -183,12 +216,13 @@ pkgs.testers.runNixOSTest {
       };
     };
 
-    worker1 = {
-      imports = [ worker ];
+    client = {
+      imports = [ common ];
       environment.systemPackages = [ pkgs.buck2 ];
       virtualisation.memorySize = lib.mkForce 3072;
     };
 
+    worker1 = worker;
     worker2 = worker;
   };
 
@@ -205,7 +239,7 @@ pkgs.testers.runNixOSTest {
     scheduler.wait_for_unit("buildbarn-router.service")
     scheduler.wait_for_open_port(8982)
     scheduler.wait_for_open_port(8983)
-    worker1.wait_for_open_port(8980)
+    client.wait_for_open_port(8980)
 
     with subtest("every worker registers its shared and affinity queues"):
         scheduler.wait_until_succeeds(
@@ -214,11 +248,11 @@ pkgs.testers.runNixOSTest {
             timeout=120,
         )
 
-    worker1.succeed("cp -r ${project} /root/project && chmod -R u+w /root/project")
+    client.succeed("cp -r ${project} /root/project && chmod -R u+w /root/project")
 
     def build(*targets):
-        return worker1.succeed(
-            "cd /root/project && HOME=/root buck2 build --remote-only --show-full-output "
+        return client.succeed(
+            "cd /root/project && HOME=/root buck2 build --prefer-remote --show-full-output "
             + " ".join(targets)
             + " 2>&1"
         )
@@ -226,7 +260,7 @@ pkgs.testers.runNixOSTest {
     def output_of(log, target):
         for line in log.splitlines():
             if line.startswith(f"root//:{target} "):
-                return worker1.succeed(f"cat {line.split()[1]}").strip()
+                return client.succeed(f"cat {line.split()[1]}").strip()
         raise AssertionError(f"no output for {target} in:\n{log}")
 
     with subtest("actions with one affinity key run on one worker host"):
@@ -247,7 +281,7 @@ pkgs.testers.runNixOSTest {
         assert output_of(build("//:third"), "third") == home
 
     with subtest("plain actions come from the cache, affinity actions do not"):
-        worker1.succeed("cd /root/project && HOME=/root buck2 clean")
+        client.succeed("cd /root/project && HOME=/root buck2 clean")
         log = build("//:plain", "//:first")
         assert "cached: 1, remote: 1" in log, log
         assert output_of(log, "first") == home, log

@@ -115,10 +115,6 @@ in
     "fsac"
   ];
 
-  imageOf =
-    name: storePath:
-    "${name}@${builtins.substring 0 32 (baseNameOf (builtins.unsafeDiscardStringContext storePath))}";
-
   storage =
     { directory, sizeGiB }:
     {
@@ -257,27 +253,19 @@ in
       workerName,
       slots,
       cacheGiB,
-      images,
       affinitySlots,
     }:
     let
       remote = remoteBlobstore storageHosts;
-      runner = image: toolchainPath: properties: concurrency: pool: {
+      runner = properties: concurrency: pool: {
         endpoint.address = "unix://${runnerSocket}";
         inherit concurrency;
         instanceNamePrefix = "";
-        platform = platform (
-          {
-            OSFamily = "linux";
-            container-image = image;
-          }
-          // properties
-        );
+        platform = platform ({ OSFamily = "linux"; } // properties);
         workerId = {
           host = workerName;
           inherit pool;
         };
-        environmentVariables.PATH = "${toolchainPath}/bin";
       };
     in
     {
@@ -299,15 +287,10 @@ in
             maximumCacheSizeBytes = cacheGiB * GiB;
             cacheReplacementPolicy = "LEAST_RECENTLY_USED";
           };
-          runners = lib.concatLists (
-            lib.mapAttrsToList (
-              image: toolchainPath:
-              [ (runner image toolchainPath { } slots "shared") ]
-              ++ lib.optional (affinitySlots > 0) (
-                runner image toolchainPath { host = workerName; } affinitySlots "affinity"
-              )
-            ) images
-          );
+          runners = [
+            (runner { } slots "shared")
+          ]
+          ++ lib.optional (affinitySlots > 0) (runner { host = workerName; } affinitySlots "affinity");
         }
       ];
       inputDownloadConcurrency = 16;
