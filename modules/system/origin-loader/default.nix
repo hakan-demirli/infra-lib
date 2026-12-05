@@ -1,0 +1,53 @@
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+let
+  cfg = config.system.originLoader;
+  handler = pkgs.callPackage ./handler.nix { inherit (config.boot.kernelPackages) kernel; };
+  name = "origin-loader";
+  links = "/sys/fs/bpf/${name}";
+in
+{
+  options.system.originLoader.enable = lib.mkEnableOption ''
+    the binfmt_misc handler that runs ELF binaries whose PT_INTERP starts with
+    "$ORIGIN/" natively, with that loader resolved against the directory of
+    the binary
+  '';
+
+  config = lib.mkIf cfg.enable {
+    environment.etc."binfmt.d/${name}.conf".text = ''
+      :${name}:B::::origin_loader:
+    '';
+
+    systemd.services = {
+      ${name} = {
+        description = "Load the binfmt_misc handler that resolves $ORIGIN in the ELF interpreter";
+        wantedBy = [ "systemd-binfmt.service" ];
+        before = [
+          "systemd-binfmt.service"
+          "shutdown.target"
+        ];
+        conflicts = [ "shutdown.target" ];
+        unitConfig.DefaultDependencies = false;
+        path = [ pkgs.bpftools ];
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+        };
+        script = ''
+          rm -rf ${links}
+          mkdir ${links}
+          bpftool struct_ops register ${handler}/lib/bpf/origin-loader.bpf.o ${links}
+        '';
+        preStop = ''
+          rm -rf ${links}
+        '';
+      };
+
+      systemd-binfmt.restartTriggers = [ handler ];
+    };
+  };
+}

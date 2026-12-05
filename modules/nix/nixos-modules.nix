@@ -35,6 +35,7 @@ _: {
     system-locale = ../system/locale.nix;
     system-v4l2loopback = ../system/v4l2loopback.nix;
     system-fpga = ../system/fpga;
+    system-origin-loader = ../system/origin-loader;
 
     ops-kexec = ../ops/kexec.nix;
   };
