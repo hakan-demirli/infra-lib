@@ -61,7 +61,7 @@ func run(t tree, storePathsFile string) error {
 		if !isStoreReference(path) {
 			return fmt.Errorf("%s is not a store path", path)
 		}
-		if err := command("cp", "-a", "--no-preserve=ownership", path, t.store()); err != nil {
+		if err := command("cp", "-a", "--no-preserve=links,ownership", path, t.store()); err != nil {
 			return err
 		}
 	}
@@ -72,7 +72,10 @@ func run(t tree, storePathsFile string) error {
 		if err != nil {
 			return err
 		}
-		return relocate(t, path, entry)
+		if err := relocate(t, path, entry); err != nil {
+			return fmt.Errorf("relocating %s: %w", path, err)
+		}
+		return nil
 	}); err != nil {
 		return err
 	}
@@ -80,7 +83,10 @@ func run(t tree, storePathsFile string) error {
 		if err != nil {
 			return err
 		}
-		return verify(path, entry)
+		if err := verify(path, entry); err != nil {
+			return fmt.Errorf("verifying %s: %w", path, err)
+		}
+		return nil
 	})
 }
 
