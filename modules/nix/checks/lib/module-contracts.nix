@@ -211,6 +211,20 @@ let
     config:
     config.networking.firewall.interfaces.${config.services.tailscale.interfaceName}.allowedTCPPorts;
   jellyfin = evalModule "/modules/services/jellyfin.nix" { };
+  buildbarnImpermanent =
+    evalModuleOn
+      {
+        id = "storage";
+        impermanence.enable = true;
+      }
+      "/modules/services/buildbarn"
+      {
+        services.cluster-buildbarn = {
+          schedulerHost = "scheduler";
+          storageHosts = [ "storage" ];
+          frontend.enable = true;
+        };
+      };
   reverseSsh =
     tailnetOnly:
     evalModule "/modules/services/reverse-ssh-server.nix" {
@@ -301,6 +315,11 @@ let
       ]
       && !lib.elem 8096 jellyfin.networking.firewall.allowedTCPPorts
       && !hasFailure "tailnetOnlyTCPPorts" jellyfin;
+    buildbarn-keeps-etc-on-impermanent-hosts =
+      buildbarnImpermanent.environment.etc ? "buildbarn/images.json"
+      && lib.any (
+        d: d.directory == "/var/lib/buildbarn/storage"
+      ) buildbarnImpermanent.environment.persistence."/persist/system".directories;
     reverse-ssh-server-public-by-default =
       lib.elem 42001 (reverseSsh false).networking.firewall.allowedTCPPorts
       && !lib.elem 42001 (tailnetPortsOf (reverseSsh false));

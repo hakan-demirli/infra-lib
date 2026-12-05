@@ -292,36 +292,38 @@ in
     }
 
     (mkIf anyRole (
-      {
-        users.users.buildbarn = {
-          isSystemUser = true;
-          group = "buildbarn";
-          description = "Buildbarn";
-        };
-        users.groups.buildbarn = { };
+      lib.mkMerge [
+        {
+          users.users.buildbarn = {
+            isSystemUser = true;
+            group = "buildbarn";
+            description = "Buildbarn";
+          };
+          users.groups.buildbarn = { };
 
-        systemd.slices.buildbarn = {
-          description = "Buildbarn";
-          sliceConfig.CPUWeight = cfg.cpuWeight;
-        };
+          systemd.slices.buildbarn = {
+            description = "Buildbarn";
+            sliceConfig.CPUWeight = cfg.cpuWeight;
+          };
 
-        environment.etc."buildbarn/images.json".text = builtins.toJSON cfg.images;
+          environment.etc."buildbarn/images.json".text = builtins.toJSON cfg.images;
 
-        networking.firewall.allowedTCPPorts = lib.mkIf cfg.openFirewall (
-          lib.optional cfg.storage.enable ports.storage
-          ++ lib.optional cfg.frontend.enable ports.frontend
-          ++ lib.optionals cfg.scheduler.enable [
-            ports.schedulerClients
-            ports.schedulerWorkers
-          ]
-        );
-      }
-      // lib.optionalAttrs impermanenceEnabled {
-        environment.persistence.${cfg.persistentRoot}.directories =
-          lib.optional cfg.storage.enable (persistedDirectory storageDirectory)
-          ++ lib.optional cfg.scheduler.enable (persistedDirectory (dirOf homesFile))
-          ++ lib.optional cfg.worker.affinity.enable (persistedDirectory cfg.affinityStateDirectory);
-      }
+          networking.firewall.allowedTCPPorts = lib.mkIf cfg.openFirewall (
+            lib.optional cfg.storage.enable ports.storage
+            ++ lib.optional cfg.frontend.enable ports.frontend
+            ++ lib.optionals cfg.scheduler.enable [
+              ports.schedulerClients
+              ports.schedulerWorkers
+            ]
+          );
+        }
+        (lib.optionalAttrs impermanenceEnabled {
+          environment.persistence.${cfg.persistentRoot}.directories =
+            lib.optional cfg.storage.enable (persistedDirectory storageDirectory)
+            ++ lib.optional cfg.scheduler.enable (persistedDirectory (dirOf homesFile))
+            ++ lib.optional cfg.worker.affinity.enable (persistedDirectory cfg.affinityStateDirectory);
+        })
+      ]
     ))
 
     (mkIf cfg.storage.enable {
