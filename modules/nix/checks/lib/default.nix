@@ -22,6 +22,7 @@
   slurm-accounting = import ./slurm-accounting.nix { inherit pkgs; };
   slurm-job-confinement = import ./slurm-job-confinement.nix { inherit pkgs; };
   origin-loader = import ./origin-loader.nix { inherit pkgs; };
+  relocated-closure = import ./relocated-closure.nix { inherit pkgs; };
   fleet-deploy-controller = import ./fleet-deploy-controller.nix { inherit pkgs self inputs; };
   impermanence-contract = import ./impermanence-contract.nix {
     inherit pkgs self inputs;
