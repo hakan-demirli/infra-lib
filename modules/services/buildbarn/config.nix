@@ -266,6 +266,7 @@ in
           host = workerName;
           inherit pool;
         };
+        environmentVariables.PATH = "/bin";
       };
     in
     {

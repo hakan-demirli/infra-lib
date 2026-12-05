@@ -91,6 +91,14 @@ let
         )
         return [DefaultInfo(default_output = out)]
 
+    def _script_impl(ctx):
+        script = ctx.actions.write("script.sh", ["#!/usr/bin/env bash", 'echo "$HOSTNAME $BASH_VERSION" > "$1"'], is_executable = True)
+        out = ctx.actions.declare_output("out")
+        ctx.actions.run(cmd_args(script, out.as_output()), category = "script")
+        return [DefaultInfo(default_output = out)]
+
+    script = rule(impl = _script_impl, attrs = {})
+
     host_name = rule(
         impl = _host_name_impl,
         attrs = {
@@ -150,7 +158,9 @@ let
     EOF
 
     cat > $out/BUCK <<'EOF'
-    load(":defs.bzl", "host_name")
+    load(":defs.bzl", "host_name", "script")
+
+    script(name = "script")
 
     [
         host_name(
@@ -279,6 +289,11 @@ pkgs.testers.runNixOSTest {
         scheduler.wait_for_open_port(8985)
         assert scheduler.succeed(invocation) == scheduler_run, "restarting the router restarted the scheduler"
         assert output_of(build("//:third"), "third") == home
+
+    with subtest("scripts find bash through /usr/bin/env"):
+        host, version = output_of(build("//:script"), "script").split(" ", 1)
+        assert host in ("worker1", "worker2"), host
+        assert version.startswith("${lib.versions.majorMinor pkgs.pkgsStatic.bash.version}."), version
 
     with subtest("plain actions come from the cache, affinity actions do not"):
         client.succeed("cd /root/project && HOME=/root buck2 clean")

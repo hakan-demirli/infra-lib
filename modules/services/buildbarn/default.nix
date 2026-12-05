@@ -409,10 +409,17 @@ in
           requires = [ "origin-loader.service" ];
           serviceConfig = {
             RuntimeDirectory = runnerRuntimeDirectory;
-            TemporaryFileSystem = "/nix/store:ro";
+            TemporaryFileSystem = [
+              "/nix/store:ro"
+              "/bin:ro"
+              "/usr/bin:ro"
+            ];
             BindReadOnlyPaths = [
               "${packages.remoteExecution}"
               "${runnerConfig}"
+              "${lib.getExe pkgs.pkgsStatic.bash}:/bin/bash"
+              "${lib.getExe pkgs.pkgsStatic.bash}:/bin/sh"
+              "${pkgs.pkgsStatic.coreutils}/bin/env:/usr/bin/env"
             ];
             StateDirectory = [
               "buildbarn/worker"
