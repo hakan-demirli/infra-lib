@@ -417,9 +417,8 @@ in
             BindReadOnlyPaths = [
               "${packages.remoteExecution}"
               "${runnerConfig}"
-              "${lib.getExe pkgs.pkgsStatic.bash}:/bin/bash"
-              "${lib.getExe pkgs.pkgsStatic.bash}:/bin/sh"
-              "${pkgs.pkgsStatic.coreutils}/bin/env:/usr/bin/env"
+              "${packages.runnerUserland}/bin:/bin"
+              "${packages.runnerUserland}/bin/env:/usr/bin/env"
             ];
             StateDirectory = [
               "buildbarn/worker"

@@ -92,7 +92,19 @@ let
         return [DefaultInfo(default_output = out)]
 
     def _script_impl(ctx):
-        script = ctx.actions.write("script.sh", ["#!/usr/bin/env bash", 'echo "$HOSTNAME $BASH_VERSION" > "$1"'], is_executable = True)
+        script = ctx.actions.write(
+            "script.sh",
+            [
+                "#!/usr/bin/env bash",
+                "set -euo pipefail",
+                "mkdir -p packed/top unpacked",
+                'echo "$HOSTNAME $BASH_VERSION" > packed/top/out',
+                "tar -czf packed.tar.gz -C packed top",
+                "tar -xzf packed.tar.gz -C unpacked --strip-components=1",
+                'cp unpacked/out "$1"',
+            ],
+            is_executable = True,
+        )
         out = ctx.actions.declare_output("out")
         ctx.actions.run(cmd_args(script, out.as_output()), category = "script")
         return [DefaultInfo(default_output = out)]
@@ -290,7 +302,7 @@ pkgs.testers.runNixOSTest {
         assert scheduler.succeed(invocation) == scheduler_run, "restarting the router restarted the scheduler"
         assert output_of(build("//:third"), "third") == home
 
-    with subtest("scripts find bash through /usr/bin/env"):
+    with subtest("scripts run on the static userland of the runner"):
         host, version = output_of(build("//:script"), "script").split(" ", 1)
         assert host in ("worker1", "worker2"), host
         assert version.startswith("${lib.versions.majorMinor pkgs.pkgsStatic.bash.version}."), version

@@ -3,6 +3,8 @@
   stdenvNoCC,
   fetchurl,
   buildGoModule,
+  runCommand,
+  pkgsStatic,
 }:
 let
   inherit (stdenvNoCC.hostPlatform) system;
@@ -74,6 +76,15 @@ in
       };
     };
   };
+
+  runnerUserland = runCommand "buildbarn-runner-userland" { } ''
+    mkdir -p $out/bin
+    cp ${lib.getExe pkgsStatic.bash} $out/bin/bash
+    ln -s bash $out/bin/sh
+    cp -P ${pkgsStatic.coreutils}/bin/* $out/bin/
+    cp ${lib.getExe (pkgsStatic.gnutar.override { aclSupport = false; })} $out/bin/tar
+    cp ${lib.getExe pkgsStatic.gzip} $out/bin/gzip
+  '';
 
   affinityRouter = buildGoModule {
     pname = "bb-affinity-router";
