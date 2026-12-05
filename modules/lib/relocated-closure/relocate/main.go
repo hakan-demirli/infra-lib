@@ -4,6 +4,7 @@ import (
 	"debug/elf"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -159,16 +160,31 @@ func relocateElf(t tree, path string) error {
 	return command("patchelf", append(arguments, path)...)
 }
 
+func isElf(handle *os.File) (bool, error) {
+	magic := make([]byte, len(elf.ELFMAG))
+	_, err := io.ReadFull(handle, magic)
+	switch {
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return false, nil
+	case err != nil:
+		return false, err
+	}
+	return string(magic) == elf.ELFMAG, nil
+}
+
 func readLoaderPaths(path string) (loaderPaths, bool, error) {
-	file, err := elf.Open(path)
+	handle, err := os.Open(path)
 	if err != nil {
-		var formatError *elf.FormatError
-		if errors.As(err, &formatError) {
-			return loaderPaths{}, false, nil
-		}
 		return loaderPaths{}, false, err
 	}
-	defer file.Close()
+	defer handle.Close()
+	if ok, err := isElf(handle); err != nil || !ok {
+		return loaderPaths{}, false, err
+	}
+	file, err := elf.NewFile(handle)
+	if err != nil {
+		return loaderPaths{}, false, err
+	}
 	if file.Type != elf.ET_EXEC && file.Type != elf.ET_DYN {
 		return loaderPaths{}, false, nil
 	}
@@ -180,7 +196,7 @@ func readLoaderPaths(path string) (loaderPaths, bool, error) {
 		}
 		contents := make([]byte, program.Filesz)
 		if _, err := program.ReadAt(contents, 0); err != nil {
-			return loaderPaths{}, false, fmt.Errorf("%s: %w", path, err)
+			return loaderPaths{}, false, err
 		}
 		paths.interpreter = strings.TrimRight(string(contents), "\x00")
 	}
@@ -189,13 +205,13 @@ func readLoaderPaths(path string) (loaderPaths, bool, error) {
 		dynamic = dynamic || program.Type == elf.PT_DYNAMIC
 	}
 	if dynamic && file.Section(".dynamic") == nil {
-		return loaderPaths{}, false, fmt.Errorf("%s has a dynamic segment but no .dynamic section", path)
+		return loaderPaths{}, false, errors.New("dynamic segment without a .dynamic section")
 	}
 	if dynamic {
 		for _, tag := range []elf.DynTag{elf.DT_RUNPATH, elf.DT_RPATH} {
 			values, err := file.DynString(tag)
 			if err != nil {
-				return loaderPaths{}, false, fmt.Errorf("%s: %w", path, err)
+				return loaderPaths{}, false, err
 			}
 			for _, value := range values {
 				paths.runpath = append(paths.runpath, filepath.SplitList(value)...)
@@ -213,7 +229,7 @@ func verify(path string, entry fs.DirEntry) error {
 			return err
 		}
 		if isStoreReference(target) {
-			return fmt.Errorf("%s still links to %s", path, target)
+			return fmt.Errorf("still links to %s", target)
 		}
 	case entry.Type().IsRegular():
 		paths, ok, err := readLoaderPaths(path)
@@ -221,11 +237,11 @@ func verify(path string, entry fs.DirEntry) error {
 			return err
 		}
 		if isStoreReference(paths.interpreter) {
-			return fmt.Errorf("%s still loads %s", path, paths.interpreter)
+			return fmt.Errorf("still loads %s", paths.interpreter)
 		}
 		for _, directory := range paths.runpath {
 			if !strings.HasPrefix(directory, "$ORIGIN") {
-				return fmt.Errorf("%s still searches %s", path, directory)
+				return fmt.Errorf("still searches %s", directory)
 			}
 		}
 	}
