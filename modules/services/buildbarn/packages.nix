@@ -14,7 +14,6 @@ let
     }
     .${system} or (throw "buildbarn: no release binaries for ${system}");
 
-  # A plain Go build fails without the dependency patches of upstream's Bazel build.
   release =
     {
       repo,

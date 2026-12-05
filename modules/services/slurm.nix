@@ -188,7 +188,6 @@ in
           clusterName = if clusterRec == null then "" else clusterRec.id;
           procTrackType = "proctrack/cgroup";
 
-          # ConstrainRAMSpace limits only RAM; a job over its --mem then uses swap and slows the host.
           extraCgroupConfig = ''
             ConstrainCores=yes
             ConstrainRAMSpace=yes

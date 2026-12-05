@@ -47,7 +47,6 @@ pkgs.testers.runNixOSTest {
         })
       ];
       zramSwap.enable = true;
-      # The test instrumentation panics on every OOM; the hosts keep the kernel default.
       boot.kernel.sysctl."vm.panic_on_oom" = 0;
     };
   };
