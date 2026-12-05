@@ -18,6 +18,13 @@ in
   '';
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = lib.versionAtLeast config.boot.kernelPackages.kernel.version "7.3";
+        message = "system.originLoader needs the BPF binfmt_misc handlers of Linux 7.3; this host boots ${config.boot.kernelPackages.kernel.version}.";
+      }
+    ];
+
     environment.etc."binfmt.d/${name}.conf".text = ''
       :${name}:B::::origin_loader:
     '';
