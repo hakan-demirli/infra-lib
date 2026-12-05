@@ -5,6 +5,7 @@ let
     "scheduler"
     "storage"
     "worker"
+    "frontend"
   ];
 in
 {
@@ -30,12 +31,13 @@ in
           ) hosts
         );
     in
-    {
+    rec {
       scheduler = lib.unique (lib.mapAttrsToList (_: c: c.remote_execution.scheduler) active);
       storage = lib.unique (
         lib.concatLists (lib.mapAttrsToList (_: c: c.remote_execution.storage) active)
       );
       worker = lib.unique (lib.concatMap workersOf (lib.attrNames active));
+      frontend = lib.unique (scheduler ++ storage ++ worker);
     };
 
   portsOf =
