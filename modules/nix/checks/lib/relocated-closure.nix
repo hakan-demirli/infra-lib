@@ -2,12 +2,19 @@
 let
   rustc = pkgs.pkgsStatic.buildPackages.rustc.unwrapped;
   lld = pkgs.llvmPackages.lld;
+  twins = pkgs.runCommand "twins" { } ''
+    mkdir -p $out/bin $out/libexec/nested/deeper $out/share
+    cp ${pkgs.hello}/bin/hello $out/bin/hello
+    ln $out/bin/hello $out/libexec/nested/deeper/hello
+    touch $out/share/empty
+  '';
   toolchain = import ../../../lib/relocated-closure {
     inherit pkgs;
     name = "rust-musl";
     roots = [
       rustc
       lld
+      twins
     ];
   };
   root = "/opt/toolchain";
@@ -40,6 +47,11 @@ pkgs.testers.runNixOSTest {
 
     with subtest("the store is hidden in the sealed view"):
         machine.fail(f"{sealed} ${pkgs.coreutils}/bin/true")
+
+    with subtest("hard-linked copies of one binary at different depths load their own closure"):
+        for binary in ("bin/hello", "libexec/nested/deeper/hello"):
+            output = machine.succeed(f"{sealed} ${root}/${toolchain.locate twins}/{binary}")
+            assert output.strip() == "Hello, world!", output
 
     with subtest("rustc derives its default sysroot from the relocated tree"):
         default_sysroot = machine.succeed(f"{sealed} ${relocatedRustc} --print sysroot").strip()
