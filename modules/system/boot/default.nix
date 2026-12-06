@@ -25,6 +25,7 @@ in
   boot.loader = {
     systemd-boot = {
       enable = lib.mkDefault true;
+      configurationLimit = lib.mkDefault 4;
       bootCounting = {
         enable = lib.mkDefault (!hibernates);
         tries = lib.mkDefault 1;
