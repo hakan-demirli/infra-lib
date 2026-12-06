@@ -1,4 +1,5 @@
 {
+  config,
   installer,
   lib,
   pkgs,
@@ -109,9 +110,11 @@ in
       StandardOutput = "journal+console";
       StandardError = "journal+console";
     };
-    path = with pkgs; [
-      coreutils
-      util-linux
+    path = [
+      config.nix.package
+      pkgs.coreutils
+      pkgs.kmod
+      pkgs.util-linux
     ];
     script = ''
       set -euo pipefail
