@@ -36,6 +36,7 @@ _: {
     system-v4l2loopback = ../system/v4l2loopback.nix;
     system-fpga = ../system/fpga;
     system-origin-loader = ../system/origin-loader;
+    system-builds-slice = ../system/builds-slice.nix;
 
     ops-kexec = ../ops/kexec.nix;
   };

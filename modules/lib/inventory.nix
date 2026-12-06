@@ -1041,6 +1041,21 @@ let
       (optional (
         !any (hid: (hosts.${hid}.remote_execution_worker or null) != null) members
       ) "cluster '${c.id}' has remote_execution but no host with remote_execution_worker")
+      (map
+        (
+          hid:
+          "cluster '${c.id}' remote_execution.action_memory_gib=${toString re.action_memory_gib} is more than hardware.ram_mib=${
+            toString hosts.${hid}.hardware.ram_mib
+          } of worker '${hid}'"
+        )
+        (
+          filter (
+            hid:
+            (hosts.${hid}.remote_execution_worker or null) != null
+            && re.action_memory_gib * 1024 > hosts.${hid}.hardware.ram_mib
+          ) members
+        )
+      )
     ]);
 
   hostRemoteExecutionWorkerContract =

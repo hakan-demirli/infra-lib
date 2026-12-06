@@ -186,6 +186,27 @@ let
       "hosts/lab/h-node.nix" = validHost "h-node" extra;
     };
 
+  remoteExecutionFiles = actionMemoryGiB: {
+    "users/inventory-user.nix" = validUser "inventory-user";
+    "deployment-roles/compute-role.nix" = validDeploymentRole "compute-role";
+    "hosts/lab/h-worker.nix" = validHost "h-worker" "remote_execution_worker = { };";
+    "clusters/c-build.nix" = ''
+      {
+        id = "c-build";
+        ownership = {
+          class = "personal";
+          owner = "inventory-user";
+        };
+        members.hosts = [ "h-worker" ];
+        remote_execution = {
+          scheduler = "h-worker";
+          storage = [ "h-worker" ];
+          action_memory_gib = ${toString actionMemoryGiB};
+        };
+      }
+    '';
+  };
+
   validHost = id: extra: ''
     {
       id = "${id}";
@@ -900,6 +921,18 @@ let
         hardware.cpu_efficiency_cores_per_socket = 4;
         system_reserved.memory_mib = 2048;
       '';
+    };
+
+    remote-execution-accepts-an-action-memory-limit-within-the-workers = {
+      desc = "a cluster limits the memory of one action";
+      expectFail = false;
+      files = remoteExecutionFiles 8;
+    };
+
+    remote-execution-rejects-an-action-memory-limit-above-a-worker = {
+      desc = "the memory limit of one action fits in the memory of every worker";
+      expectFail = true;
+      files = remoteExecutionFiles 32;
     };
 
     orphan-ssh-trust-intent = {

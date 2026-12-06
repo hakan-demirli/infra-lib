@@ -249,25 +249,31 @@ in
       storageHosts,
       schedulerHost,
       directory,
-      runnerSocket,
       workerName,
-      slots,
       cacheGiB,
-      affinitySlots,
+      runners,
     }:
     let
       remote = remoteBlobstore storageHosts;
-      runner = properties: concurrency: pool: {
-        endpoint.address = "unix://${runnerSocket}";
-        inherit concurrency;
-        instanceNamePrefix = "";
-        platform = platform ({ OSFamily = "linux"; } // properties);
-        workerId = {
-          host = workerName;
-          inherit pool;
+      runner =
+        {
+          socket,
+          properties,
+          pool,
+          slot,
+        }:
+        {
+          endpoint.address = "unix://${socket}";
+          concurrency = 1;
+          instanceNamePrefix = "";
+          platform = platform ({ OSFamily = "linux"; } // properties);
+          workerId = {
+            host = workerName;
+            inherit pool;
+            slot = toString slot;
+          };
+          environmentVariables.PATH = "/bin";
         };
-        environmentVariables.PATH = "/bin";
-      };
     in
     {
       blobstore = {
@@ -288,10 +294,7 @@ in
             maximumCacheSizeBytes = cacheGiB * GiB;
             cacheReplacementPolicy = "LEAST_RECENTLY_USED";
           };
-          runners = [
-            (runner { } slots "shared")
-          ]
-          ++ lib.optional (affinitySlots > 0) (runner { host = workerName; } affinitySlots "affinity");
+          runners = map runner runners;
         }
       ];
       inputDownloadConcurrency = 16;
@@ -307,7 +310,6 @@ in
     { directory, runnerSocket }:
     {
       buildDirectoryPath = "${directory}/build";
-      global = global ports.diagnostics.runner;
       grpcServers = [
         {
           listenPaths = [ runnerSocket ];

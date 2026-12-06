@@ -225,6 +225,21 @@ let
           frontend.enable = true;
         };
       };
+  buildbarnWorker = evalModuleOn { id = "worker"; } "/modules/services/buildbarn" {
+    services.cluster-buildbarn = {
+      schedulerHost = "scheduler";
+      storageHosts = [ "storage" ];
+      worker = {
+        enable = true;
+        slots = 2;
+        actionMemoryGiB = 8;
+        affinity = {
+          enable = true;
+          slots = 1;
+        };
+      };
+    };
+  };
   reverseSsh =
     tailnetOnly:
     evalModule "/modules/services/reverse-ssh-server.nix" {
@@ -376,6 +391,24 @@ let
     buildbarn-persists-storage-on-impermanent-hosts = lib.any (
       d: d.directory == "/var/lib/buildbarn/storage"
     ) buildbarnImpermanent.environment.persistence."/persist/system".directories;
+    buildbarn-runs-each-action-in-its-own-runner =
+      let
+        units = buildbarnWorker.systemd.services;
+        runner = units.buildbarn-runner-shared-1.serviceConfig;
+      in
+      !(units ? buildbarn-runner-shared-2)
+      && runner.Slice == "builds.slice"
+      && runner.MemoryMax == "8G"
+      && runner.MemorySwapMax == "8G"
+      && !(runner ? CPUQuota)
+      && runner.CPUWeight == 100
+      && buildbarnWorker.systemd.slices.builds.sliceConfig.CPUWeight == 20
+      &&
+        lib.sort lib.lessThan units.buildbarn-worker.requires == [
+          "buildbarn-runner-affinity-0.service"
+          "buildbarn-runner-shared-0.service"
+          "buildbarn-runner-shared-1.service"
+        ];
     reverse-ssh-server-public-by-default =
       lib.elem 42001 (reverseSsh false).networking.firewall.allowedTCPPorts
       && !lib.elem 42001 (tailnetPortsOf (reverseSsh false));

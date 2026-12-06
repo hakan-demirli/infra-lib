@@ -1400,6 +1400,13 @@ let
         default = 64;
         description = "Size of the CAS on each storage host.";
       };
+      action_memory_gib = mkOption {
+        type = ints.positive;
+        description = ''
+          Memory that one action cannot exceed, on every worker of the
+          cluster. An action can also use this amount of swap.
+        '';
+      };
       affinity = mkOption {
         type = remoteExecutionAffinity;
         default = { };

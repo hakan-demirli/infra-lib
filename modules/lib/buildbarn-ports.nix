@@ -10,6 +10,5 @@
     storage = 9981;
     scheduler = 9982;
     worker = 9983;
-    runner = 9984;
   };
 }

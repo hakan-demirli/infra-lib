@@ -111,6 +111,18 @@ let
 
     script = rule(impl = _script_impl, attrs = {})
 
+    def _shell_impl(ctx):
+        script = ctx.actions.write(
+            "script.sh",
+            ["#!/usr/bin/env bash", "set -euo pipefail"] + ctx.attrs.lines,
+            is_executable = True,
+        )
+        out = ctx.actions.declare_output("out")
+        ctx.actions.run(cmd_args(script, out.as_output()), category = "shell", identifier = ctx.label.name)
+        return [DefaultInfo(default_output = out)]
+
+    shell = rule(impl = _shell_impl, attrs = {"lines": attrs.list(attrs.string())})
+
     host_name = rule(
         impl = _host_name_impl,
         attrs = {
@@ -170,9 +182,25 @@ let
     EOF
 
     cat > $out/BUCK <<'EOF'
-    load(":defs.bzl", "host_name", "script")
+    load(":defs.bzl", "host_name", "script", "shell")
 
     script(name = "script")
+
+    shell(
+        name = "limits",
+        lines = [
+            "cgroup=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)",
+            'echo "$(cat "$cgroup/cpu.max") $(cat "$cgroup/memory.max") $(cat "$cgroup/memory.swap.max")" > "$1"',
+        ],
+    )
+
+    shell(
+        name = "hog",
+        lines = [
+            'case "$HOSTNAME" in worker*) ;; *) exit 1 ;; esac',
+            'head -c 2G /dev/zero | tail > "$1"',
+        ],
+    )
 
     [
         host_name(
@@ -182,7 +210,7 @@ let
         for name in ["first", "second", "third"]
     ]
 
-    host_name(name = "plain")
+    [host_name(name = name) for name in ["plain", "after"]]
     EOF
   '';
 
@@ -209,9 +237,12 @@ let
       worker = {
         enable = true;
         slots = 2;
+        actionMemoryGiB = 1;
         affinity.enable = true;
       };
     };
+    virtualisation.memorySize = lib.mkForce 3072;
+    boot.kernel.sysctl."vm.panic_on_oom" = 0;
     services.prometheus.exporters.node = {
       enable = true;
       openFirewall = true;
@@ -306,6 +337,23 @@ pkgs.testers.runNixOSTest {
         host, version = output_of(build("//:script"), "script").split(" ", 1)
         assert host in ("worker1", "worker2"), host
         assert version.startswith("${lib.versions.majorMinor pkgs.pkgsStatic.bash.version}."), version
+
+    with subtest("an action has no CPU limit and has a memory limit"):
+        quota, _, memory, swap = output_of(build("//:limits"), "limits").split()
+        assert quota == "max", quota
+        assert memory == str(1024**3), memory
+        assert swap == str(1024**3), swap
+        for node in (worker1, worker2):
+            assert node.succeed("cat /sys/fs/cgroup/builds.slice/cpu.weight").strip() == "20"
+
+    with subtest("an action over its memory fails, and the runners stay up"):
+        units = "systemctl show -p InvocationID --value 'buildbarn-runner-*.service' buildbarn-worker.service"
+        kills = "cat /sys/fs/cgroup/builds.slice/buildbarn-runner-shared-*.service/memory.events | grep -c '^oom_kill [1-9]' || true"
+        runs = [node.succeed(units) for node in (worker1, worker2)]
+        client.fail("cd /root/project && HOME=/root buck2 build --prefer-remote //:hog 2>&1")
+        assert sum(int(node.succeed(kills)) for node in (worker1, worker2)) == 1, "no runner hit its memory limit"
+        assert [node.succeed(units) for node in (worker1, worker2)] == runs, "a runner or a worker restarted"
+        assert output_of(build("//:after"), "after") in ("worker1", "worker2")
 
     with subtest("plain actions come from the cache, affinity actions do not"):
         client.succeed("cd /root/project && HOME=/root buck2 clean")

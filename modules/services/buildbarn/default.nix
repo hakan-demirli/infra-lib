@@ -36,8 +36,6 @@ let
   stateDirectory = "/var/lib/buildbarn";
   storageDirectory = "${stateDirectory}/storage";
   workerDirectory = "${stateDirectory}/worker";
-  runnerRuntimeDirectory = "buildbarn-runner";
-  runnerSocket = "/run/${runnerRuntimeDirectory}/runner.sock";
   homesFile = "${stateDirectory}/router/homes.json";
   impermanenceEnabled = host != null && (host.impermanence.enable or false);
 
@@ -47,12 +45,42 @@ let
   storageAddresses = map address cfg.storageHosts;
 
   writeConfig = name: value: pkgs.writeText "buildbarn-${name}.json" (builtins.toJSON value);
-  runnerConfig = writeConfig "runner" (
-    buildbarn.runner {
-      directory = workerDirectory;
-      inherit runnerSocket;
+
+  runnerPools = [
+    {
+      pool = "shared";
+      slots = cfg.worker.slots;
+      properties = { };
+      affinity = false;
     }
-  );
+  ]
+  ++ lib.optional cfg.worker.affinity.enable {
+    pool = "affinity";
+    inherit (cfg.worker.affinity) slots;
+    properties.host = cfg.worker.name;
+    affinity = true;
+  };
+  runners = lib.concatMap (
+    runnerPool:
+    lib.genList (
+      slot:
+      let
+        unit = "buildbarn-runner-${runnerPool.pool}-${toString slot}";
+        socket = "/run/${unit}/runner.sock";
+      in
+      {
+        inherit (runnerPool) pool properties affinity;
+        inherit slot unit socket;
+        config = writeConfig unit (
+          buildbarn.runner {
+            directory = workerDirectory;
+            runnerSocket = socket;
+          }
+        );
+      }
+    ) runnerPool.slots
+  ) runnerPools;
+  runnerUnits = map (runner: "${runner.unit}.service") runners;
 
   service =
     {
@@ -195,7 +223,7 @@ in
       enable = mkOption {
         type = types.bool;
         default = workerSpec != null;
-        description = "Run bb_worker and bb_runner.";
+        description = "Run bb_worker and one bb_runner for each slot.";
       };
       name = mkOption {
         type = types.str;
@@ -217,6 +245,17 @@ in
             1;
         description = "Actions that run at the same time on this worker.";
       };
+      actionMemoryGiB = mkOption (
+        {
+          type = types.ints.positive;
+          description = ''
+            Memory that one action cannot exceed. An action can also use
+            this amount of swap. An action over the limit is killed; the
+            other actions continue.
+          '';
+        }
+        // lib.optionalAttrs (remoteExecution != null) { default = remoteExecution.action_memory_gib; }
+      );
       cacheGiB = mkOption {
         type = types.ints.positive;
         default = if workerSpec == null then 8 else workerSpec.cache_gib;
@@ -242,7 +281,10 @@ in
     };
   };
 
-  imports = [ ../../system/origin-loader ];
+  imports = [
+    ../../system/origin-loader
+    ../../system/builds-slice.nix
+  ];
 
   config = lib.mkMerge [
     {
@@ -400,34 +442,9 @@ in
 
     (mkIf cfg.worker.enable {
       system.originLoader.enable = true;
+      system.buildsSlice.enable = true;
 
       systemd.services = {
-        buildbarn-runner = service {
-          description = "Buildbarn runner";
-          command = "${packages.remoteExecution}/bin/bb_runner ${runnerConfig}";
-          after = [ "origin-loader.service" ];
-          requires = [ "origin-loader.service" ];
-          serviceConfig = {
-            RuntimeDirectory = runnerRuntimeDirectory;
-            TemporaryFileSystem = [
-              "/nix/store:ro"
-              "/bin:ro"
-              "/usr/bin:ro"
-            ];
-            BindReadOnlyPaths = [
-              "${packages.remoteExecution}"
-              "${runnerConfig}"
-              "${packages.runnerUserland}/bin:/bin"
-              "${packages.runnerUserland}/bin/env:/usr/bin/env"
-            ];
-            StateDirectory = [
-              "buildbarn/worker"
-              "buildbarn/worker/build"
-              "buildbarn/affinity"
-            ];
-          };
-        };
-
         buildbarn-worker = service {
           description = "Buildbarn worker";
           command = "${packages.remoteExecution}/bin/bb_worker ${
@@ -435,16 +452,22 @@ in
               buildbarn.worker {
                 storageHosts = storageAddresses;
                 schedulerHost = address cfg.schedulerHost;
-                inherit runnerSocket;
                 directory = workerDirectory;
                 workerName = cfg.worker.name;
-                inherit (cfg.worker) slots cacheGiB;
-                affinitySlots = if cfg.worker.affinity.enable then cfg.worker.affinity.slots else 0;
+                inherit (cfg.worker) cacheGiB;
+                runners = map (runner: {
+                  inherit (runner)
+                    socket
+                    properties
+                    pool
+                    slot
+                    ;
+                }) runners;
               }
             )
           }";
-          after = [ "buildbarn-runner.service" ];
-          requires = [ "buildbarn-runner.service" ];
+          after = runnerUnits;
+          requires = runnerUnits;
           serviceConfig = {
             ExecStartPre = "${pkgs.findutils}/bin/find ${workerDirectory}/build -mindepth 1 -delete";
             StateDirectory = [
@@ -467,7 +490,42 @@ in
             find ${cfg.affinityStateDirectory} -mindepth 1 -type d -empty -delete
           '';
         };
-      };
+      }
+      // lib.listToAttrs (
+        map (
+          runner:
+          lib.nameValuePair runner.unit (service {
+            description = "Buildbarn runner ${toString runner.slot} of the ${runner.pool} pool";
+            command = "${packages.remoteExecution}/bin/bb_runner ${runner.config}";
+            after = [ "origin-loader.service" ];
+            requires = [ "origin-loader.service" ];
+            serviceConfig = {
+              Slice = "builds.slice";
+              CPUWeight = 100;
+              MemoryMax = "${toString cfg.worker.actionMemoryGiB}G";
+              MemorySwapMax = "${toString cfg.worker.actionMemoryGiB}G";
+              OOMPolicy = "continue";
+              RuntimeDirectory = runner.unit;
+              TemporaryFileSystem = [
+                "/nix/store:ro"
+                "/bin:ro"
+                "/usr/bin:ro"
+              ];
+              BindReadOnlyPaths = [
+                "${packages.remoteExecution}"
+                "${runner.config}"
+                "${packages.runnerUserland}/bin:/bin"
+                "${packages.runnerUserland}/bin/env:/usr/bin/env"
+              ];
+              StateDirectory = [
+                "buildbarn/worker"
+                "buildbarn/worker/build"
+              ]
+              ++ lib.optional runner.affinity "buildbarn/affinity";
+            };
+          })
+        ) runners
+      );
 
       systemd.timers.buildbarn-affinity-gc = mkIf cfg.worker.affinity.enable {
         wantedBy = [ "timers.target" ];
