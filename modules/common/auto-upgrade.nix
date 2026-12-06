@@ -101,6 +101,22 @@ let
         return 1
       }
 
+      generation() {
+        local link
+        link="$(readlink /nix/var/nix/profiles/system)" || return 0
+        if [[ $link =~ ^system-([0-9]+)-link$ ]]; then
+          echo "''${BASH_REMATCH[1]}"
+        fi
+      }
+
+      restore_generation() {
+        local created
+        created="$(generation)"
+        [[ -n $1 && -n $created && $created != "$1" ]] || return 0
+        nix-env --profile /nix/var/nix/profiles/system --switch-generation "$1" \
+          && nix-env --profile /nix/var/nix/profiles/system --delete-generations "$created"
+      }
+
       exec {lock}>/run/fleet-upgrade.lock
       flock -n "$lock" || { echo "fleet-upgrade: another run is active"; exit 0; }
 
@@ -165,11 +181,15 @@ let
           ''
       }
       previous="$(readlink -f /run/current-system)"
+      before="$(generation)"
       if ! nix-env --profile /nix/var/nix/profiles/system --set "$toplevel"; then
         finish failed profile
       fi
       if ! "$toplevel/bin/switch-to-configuration" switch; then
         printf '%s switch\n' "$toplevel" > "$failed_marker"
+        if [[ "$(readlink -f /run/current-system)" == "$previous" ]]; then
+          restore_generation "$before" || echo "fleet-upgrade: could not remove the generation of $toplevel" >&2
+        fi
         finish failed switch
       fi
       if ! settled; then

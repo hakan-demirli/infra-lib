@@ -185,12 +185,14 @@ pkgs.testers.runNixOSTest {
       )
       history.insert(0, broken)
 
-      with subtest("a failed switch is not repeated for the same generation"):
+      with subtest("a failed switch is not repeated and leaves no generation"):
           publish(history, revision=broken, toplevel=broken_toplevel)
           upgrade("failed", "switch", succeeds=False)
           upgrade("failed", "switch", succeeds=False)
           assert machine.succeed("wc -l < /tmp/switch-attempts").strip() == "1"
           running(f"{base}/specialisation/next")
+          machine.succeed('test "$(readlink -f /nix/var/nix/profiles/system)" = "$(readlink -f /run/current-system)"')
+          machine.fail(f"readlink /nix/var/nix/profiles/system-*-link | grep -F {broken_toplevel}")
 
       cut_off, cut_off_toplevel = commit(f"{coreutils}/ln -s {base}/specialisation/unreachable $out")
       history.insert(0, cut_off)
