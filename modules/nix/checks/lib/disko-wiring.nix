@@ -36,6 +36,22 @@ let
     device = "/dev/sdb";
     swapSize = "16G";
   };
+  encryption.unlock = "tpm2-pin";
+  ext4Luks = mkExt4 {
+    device = "/dev/vda";
+    swapSize = "1G";
+    inherit encryption;
+  };
+  btrfsLuks = mkBtrfs {
+    device = "/dev/sda";
+    swapSize = "8G";
+    inherit encryption;
+  };
+  btrfsLvmLuks = mkBtrfsLvm {
+    device = "/dev/sdb";
+    swapSize = "16G";
+    inherit encryption;
+  };
 
   dispatcherEval =
     host:
@@ -404,7 +420,31 @@ let
     btrfsLvm = {
       partitions = builtins.attrNames btrfsLvm.disk.main.content.partitions;
       vgs = builtins.attrNames btrfsLvm.lvm_vg;
+      lvs = builtins.attrNames btrfsLvm.lvm_vg.root_vg.lvs;
       rootLvType = btrfsLvm.lvm_vg.root_vg.lvs.root.content.type;
+      swapResume = btrfsLvm.disk.main.content.partitions.swap.content.resumeDevice;
+    };
+    ext4Luks = {
+      rootType = ext4Luks.disk.main.content.partitions.root.content.type;
+      rootFormat = ext4Luks.disk.main.content.partitions.root.content.content.format;
+      swapRandom = ext4Luks.disk.main.content.partitions.swap.content.randomEncryption;
+      swapResume = ext4Luks.disk.main.content.partitions.swap.content.resumeDevice;
+    };
+    btrfsLuks = {
+      rootType = btrfsLuks.disk.main.content.partitions.root.content.type;
+      rootContentType = btrfsLuks.disk.main.content.partitions.root.content.content.type;
+      swapRandom = btrfsLuks.disk.main.content.partitions.swap.content.randomEncryption;
+      swapResume = btrfsLuks.disk.main.content.partitions.swap.content.resumeDevice;
+    };
+    btrfsLvmLuks = {
+      partitions = builtins.attrNames btrfsLvmLuks.disk.main.content.partitions;
+      rootType = btrfsLvmLuks.disk.main.content.partitions.root.content.type;
+      luksName = btrfsLvmLuks.disk.main.content.partitions.root.content.name;
+      pvVg = btrfsLvmLuks.disk.main.content.partitions.root.content.content.vg;
+      lvs = builtins.attrNames btrfsLvmLuks.lvm_vg.root_vg.lvs;
+      swapSize = btrfsLvmLuks.lvm_vg.root_vg.lvs.swap.size;
+      swapResume = btrfsLvmLuks.lvm_vg.root_vg.lvs.swap.content.resumeDevice;
+      rootLvType = btrfsLvmLuks.lvm_vg.root_vg.lvs.root.content.type;
     };
   };
 
@@ -530,7 +570,33 @@ pkgs.runCommand "disko-wiring"
 
     j '.btrfsLvm.vgs | index("root_vg")' >/dev/null || fail "btrfs-lvm: root_vg missing"
     test "$(j '.btrfsLvm.rootLvType')" = "btrfs"    || fail "btrfs-lvm: root LV content type"
-    pass "btrfs-lvm: legacy layout still produces root_vg with btrfs LV"
+    j '.btrfsLvm.partitions | index("swap")' >/dev/null || fail "btrfs-lvm: unencrypted swap partition moved"
+    test "$(j '.btrfsLvm.swapResume')" = "true"     || fail "btrfs-lvm: swap partition resumeDevice"
+    test "$(j -c '.btrfsLvm.lvs')" = '["root"]'        || fail "btrfs-lvm: unencrypted root_vg must hold only root"
+    pass "btrfs-lvm: legacy layout still produces swap partition and root_vg with btrfs LV"
+
+    test "$(j '.ext4Luks.rootType')" = "luks"       || fail "ext4 luks: root must be LUKS"
+    test "$(j '.ext4Luks.rootFormat')" = "ext4"     || fail "ext4 luks: ext4 must sit inside LUKS"
+    test "$(j '.ext4Luks.swapRandom')" = "true"     || fail "ext4 luks: swap must use a random key"
+    test "$(j '.ext4Luks.swapResume')" = "false"    || fail "ext4 luks: random-key swap cannot resume"
+    pass "ext4-single + encryption: ext4 inside LUKS, swap with random key"
+
+    test "$(j '.btrfsLuks.rootType')" = "luks"         || fail "btrfs luks: root must be LUKS"
+    test "$(j '.btrfsLuks.rootContentType')" = "btrfs" || fail "btrfs luks: btrfs must sit inside LUKS"
+    test "$(j '.btrfsLuks.swapRandom')" = "true"       || fail "btrfs luks: swap must use a random key"
+    test "$(j '.btrfsLuks.swapResume')" = "false"      || fail "btrfs luks: random-key swap cannot resume"
+    pass "btrfs-single + encryption: btrfs inside LUKS, swap with random key"
+
+    j '.btrfsLvmLuks.partitions | index("swap") == null' >/dev/null \
+      || fail "btrfs-lvm luks: swap partition outside LUKS leaks memory to disk"
+    test "$(j '.btrfsLvmLuks.rootType')" = "luks"      || fail "btrfs-lvm luks: PV must sit inside LUKS"
+    test "$(j '.btrfsLvmLuks.luksName')" = "cryptroot" || fail "btrfs-lvm luks: mapper name"
+    test "$(j '.btrfsLvmLuks.pvVg')" = "root_vg"       || fail "btrfs-lvm luks: LUKS must carry the root_vg PV"
+    test "$(j -c '.btrfsLvmLuks.lvs')" = '["root","swap"]' || fail "btrfs-lvm luks: root_vg must hold root and swap"
+    test "$(j '.btrfsLvmLuks.swapSize')" = "16G"       || fail "btrfs-lvm luks: swap LV size"
+    test "$(j '.btrfsLvmLuks.swapResume')" = "true"    || fail "btrfs-lvm luks: swap LV must be the resume device"
+    test "$(j '.btrfsLvmLuks.rootLvType')" = "btrfs"   || fail "btrfs-lvm luks: root LV content type"
+    pass "btrfs-lvm + encryption: one LUKS volume carries root and the hibernation swap"
 
     test "$scnOffEmpty" = "yes" \
       || fail "dispatcher: managed=false should produce empty disko.devices, got scnOffEmpty=$scnOffEmpty"

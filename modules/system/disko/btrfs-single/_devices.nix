@@ -2,8 +2,11 @@
   lib,
   device,
   swapSize ? "0G",
+  encryption ? null,
 }:
 let
+  luks = import ../_luks.nix;
+  encrypted = encryption != null;
   hasSwap = swapSize != "0G" && swapSize != "0" && swapSize != "";
 in
 {
@@ -29,14 +32,15 @@ in
           size = swapSize;
           content = {
             type = "swap";
-            resumeDevice = true;
+            resumeDevice = !encrypted;
+            randomEncryption = encrypted;
           };
         };
       }
       // {
         root = {
           size = "100%";
-          content = {
+          content = luks.wrap encryption {
             type = "btrfs";
             extraArgs = [ "-f" ];
             subvolumes = {

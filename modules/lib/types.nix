@@ -526,6 +526,30 @@ let
     };
   };
 
+  diskEncryption = submodule {
+    options.unlock = mkOption {
+      type = enum [
+        "passphrase"
+        "tpm2-pin"
+      ];
+      description = ''
+        How stage 1 unlocks the LUKS2 root volume. The installer always
+        formats the volume with a passphrase, which stays as the recovery
+        key.
+
+        "passphrase"
+            Stage 1 asks for that passphrase.
+
+        "tpm2-pin"
+            Stage 1 asks for a short PIN. The TPM releases the volume key
+            only for the correct PIN and limits wrong guesses with its
+            dictionary-attack lockout. Enroll it once after the first boot
+            with `disk-encryption-enroll`. Until then stage 1 asks for the
+            passphrase.
+      '';
+    };
+  };
+
   disko = submodule {
     options = {
       root_disk = mkOption { type = str; };
@@ -545,6 +569,11 @@ let
       managed = mkOption {
         type = bool;
         default = false;
+      };
+      encryption = mkOption {
+        type = nullOr diskEncryption;
+        default = null;
+        description = "Encrypt the root disk with LUKS2. Null keeps it unencrypted.";
       };
       installer.enable = mkOption {
         type = bool;

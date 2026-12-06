@@ -571,6 +571,78 @@ let
       };
     };
 
+    encryption-requires-managed-disk = {
+      desc = "disk encryption requires managed Disko";
+      expectFail = true;
+      files = {
+        "users/inventory-user.nix" = validUser "inventory-user";
+        "deployment-roles/compute-role.nix" = validDeploymentRole "compute-role";
+        "hosts/lab/h-encrypted.nix" = validHost "h-encrypted" ''
+          disko = {
+            root_disk = "/dev/disk/by-id/test-root-disk";
+            layout = "btrfs-lvm";
+            encryption.unlock = "passphrase";
+          };
+        '';
+      };
+    };
+
+    encryption-rejects-zfs = {
+      desc = "disk encryption rejects zfs-single, which needs ZFS native encryption";
+      expectFail = true;
+      files = {
+        "users/inventory-user.nix" = validUser "inventory-user";
+        "deployment-roles/compute-role.nix" = validDeploymentRole "compute-role";
+        "hosts/lab/h-encrypted.nix" = validHost "h-encrypted" ''
+          disko = {
+            root_disk = "/dev/disk/by-id/test-root-disk";
+            layout = "zfs-single";
+            managed = true;
+            encryption.unlock = "passphrase";
+          };
+        '';
+      };
+    };
+
+    encryption-rejects-hibernation-outside-luks = {
+      desc = "encrypted hibernation requires the swap inside the LUKS volume of btrfs-lvm";
+      expectFail = true;
+      files = {
+        "users/inventory-user.nix" = validUser "inventory-user";
+        "deployment-roles/compute-role.nix" = validDeploymentRole "compute-role";
+        "hosts/lab/h-encrypted.nix" = validHost "h-encrypted" ''
+          disko = {
+            root_disk = "/dev/disk/by-id/test-root-disk";
+            layout = "btrfs-single";
+            managed = true;
+            encryption.unlock = "tpm2-pin";
+          };
+          labels.hibernation = "true";
+          monitoring.always_on = false;
+        '';
+      };
+    };
+
+    encryption-accepts-hibernation-on-btrfs-lvm = {
+      desc = "encrypted btrfs-lvm accepts hibernation and the installer";
+      expectFail = false;
+      files = {
+        "users/inventory-user.nix" = validUser "inventory-user";
+        "deployment-roles/compute-role.nix" = validDeploymentRole "compute-role";
+        "hosts/lab/h-encrypted.nix" = validHost "h-encrypted" ''
+          disko = {
+            root_disk = "/dev/disk/by-id/test-root-disk";
+            layout = "btrfs-lvm";
+            managed = true;
+            encryption.unlock = "tpm2-pin";
+            installer.enable = true;
+          };
+          labels.hibernation = "true";
+          monitoring.always_on = false;
+        '';
+      };
+    };
+
     local-storage-accepts-separate-disks = {
       desc = "local_storage accepts separate by-id disks for /tmp and /scratch";
       expectFail = false;

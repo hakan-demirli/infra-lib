@@ -13,6 +13,9 @@
   deployment-role-secrets = import ./deployment-role-secrets.nix { inherit pkgs self; };
   disko-wiring = import ./disko-wiring.nix { inherit pkgs self; };
   disko-installer-contract = import ./disko-installer-contract.nix { inherit pkgs self; };
+  disko-installer-console = import ./disko-installer-console.nix { inherit pkgs self inputs; };
+  disk-encryption = import ./disk-encryption.nix { inherit pkgs self inputs; };
+  disk-encryption-layouts = import ./disk-encryption-layouts.nix { inherit pkgs self inputs; };
   boot-policy = import ./boot-policy.nix { inherit pkgs self inputs; };
   boot-assessment = import ./boot-assessment.nix { inherit pkgs self; };
   fleet-upgrade = import ./fleet-upgrade.nix { inherit pkgs self; };

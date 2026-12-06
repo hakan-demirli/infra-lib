@@ -477,6 +477,24 @@ let
       ) "host '${h.id}' configures impermanence payload while impermanence.enable=false")
     ];
 
+  hostDiskEncryptionContract =
+    h:
+    let
+      d = h.disko;
+      encrypted = d != null && d.encryption != null;
+    in
+    concatLists [
+      (optional (
+        encrypted && !d.managed
+      ) "host '${h.id}' sets disko.encryption while disko.managed=false")
+      (optional (
+        encrypted && d.layout == "zfs-single"
+      ) "host '${h.id}' sets disko.encryption on zfs-single, which needs ZFS native encryption instead")
+      (optional (encrypted && (h.labels.hibernation or null) == "true" && d.layout != "btrfs-lvm")
+        "host '${h.id}' hibernates with disko.encryption, which needs the swap inside the LUKS volume of btrfs-lvm"
+      )
+    ];
+
   hostInstallerContract =
     h:
     let
@@ -1325,6 +1343,7 @@ let
     (mapAttrsToList (_: hostClusterPinRef) hosts)
     (mapAttrsToList (_: hostSshTrustRefs) hosts)
     (mapAttrsToList (_: hostImpermanenceContract) hosts)
+    (mapAttrsToList (_: hostDiskEncryptionContract) hosts)
     (mapAttrsToList (_: hostInstallerContract) hosts)
     (mapAttrsToList (_: hostLocalStorageContract) hosts)
     (mapAttrsToList (_: hostMonitoringContract) hosts)

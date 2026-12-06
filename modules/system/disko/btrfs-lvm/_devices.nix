@@ -3,7 +3,19 @@
   device,
   swapSize,
   separateHome ? true,
+  encryption ? null,
 }:
+let
+  luks = import ../_luks.nix;
+  encrypted = encryption != null;
+  swap = {
+    size = swapSize;
+    content = {
+      type = "swap";
+      resumeDevice = true;
+    };
+  };
+in
 {
   disk = {
     main = {
@@ -28,17 +40,13 @@
               mountOptions = [ "umask=0077" ];
             };
           };
-          swap = {
-            size = swapSize;
-            content = {
-              type = "swap";
-              resumeDevice = true;
-            };
-          };
+        }
+        // lib.optionalAttrs (!encrypted) { inherit swap; }
+        // {
           root = {
             name = "root";
             size = "100%";
-            content = {
+            content = luks.wrap encryption {
               type = "lvm_pv";
               vg = "root_vg";
             };
@@ -51,7 +59,7 @@
   lvm_vg = {
     root_vg = {
       type = "lvm_vg";
-      lvs = {
+      lvs = lib.optionalAttrs encrypted { inherit swap; } // {
         root = {
           size = "100%FREE";
           content = {

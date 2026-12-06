@@ -104,6 +104,7 @@ in
     description = "Install embedded NixOS system for ${installer.hostId}";
     wantedBy = [ "multi-user.target" ];
     after = [ "local-fs.target" ];
+    before = [ "autovt@tty1.service" ];
     unitConfig.ConditionKernelCommandLine = marker;
     serviceConfig = {
       Type = "oneshot";
@@ -128,7 +129,7 @@ in
       swapoff -a || true
 
       echo "installer: applying embedded Disko configuration"
-      ${installer.diskoScript}
+      ${installer.diskoScript} < /dev/tty1 > /dev/tty1
 
       mountpoint -q /mnt
       mountpoint -q /mnt/nix
