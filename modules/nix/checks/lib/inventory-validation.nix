@@ -146,7 +146,10 @@ let
         }
       '';
       "hosts/lab/h-ctl.nix" = validHost "h-ctl" "deploy.wave = ${toString controllerWave};";
-      "hosts/lab/h-node.nix" = validHost "h-node" "deploy.wave = ${toString nodeWave};";
+      "hosts/lab/h-node.nix" = validHost "h-node" ''
+        deploy.wave = ${toString nodeWave};
+        system_reserved.memory_mib = 2048;
+      '';
       "hosts/lab/h-submit.nix" =
         lib.replaceStrings
           [ ''deployment_roles = [ "compute-role" ];'' ]
@@ -170,6 +173,17 @@ let
           };
         }
       '';
+    };
+
+  slurmNodeFiles =
+    extra:
+    slurmDeployFiles {
+      controllerWave = 0;
+      nodeWave = 0;
+      submitWave = 0;
+    }
+    // {
+      "hosts/lab/h-node.nix" = validHost "h-node" extra;
     };
 
   validHost = id: extra: ''
@@ -853,6 +867,39 @@ let
           slurm_features = [ "gpu" ];
         '';
       };
+    };
+
+    system-reserved-requires-partition = {
+      desc = "system_reserved requires partition membership";
+      expectFail = true;
+      files = {
+        "users/inventory-user.nix" = validUser "inventory-user";
+        "deployment-roles/compute-role.nix" = validDeploymentRole "compute-role";
+        "hosts/lab/h-reserved.nix" = validHost "h-reserved" ''
+          system_reserved.memory_mib = 2048;
+        '';
+      };
+    };
+
+    slurm-node-requires-system-reserved = {
+      desc = "a Slurm node declares the memory that Slurm leaves to the host";
+      expectFail = true;
+      files = slurmNodeFiles "";
+    };
+
+    slurm-node-rejects-a-reserve-of-all-memory = {
+      desc = "system_reserved leaves memory to Slurm jobs";
+      expectFail = true;
+      files = slurmNodeFiles "system_reserved.memory_mib = 16384;";
+    };
+
+    slurm-node-accepts-a-hybrid-cpu = {
+      desc = "a Slurm node declares the efficiency cores of a hybrid CPU";
+      expectFail = false;
+      files = slurmNodeFiles ''
+        hardware.cpu_efficiency_cores_per_socket = 4;
+        system_reserved.memory_mib = 2048;
+      '';
     };
 
     orphan-ssh-trust-intent = {

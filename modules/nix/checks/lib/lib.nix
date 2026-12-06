@@ -183,12 +183,12 @@ rec {
               cpu_sockets = node.sockets;
               cpu_cores_per_socket = node.coresPerSocket;
               cpu_threads_per_core = node.threadsPerCore;
-              cpu_logical_count = node.cpuLogicalCount or null;
               ram_mib = node.ramMb;
             };
             slurm_features = node.features or [ ];
             slurm_gres = node.gres or [ ];
             slurm_weight = node.weight or 100;
+            system_reserved = if node.hostName == masterHostname then null else { memory_mib = 256; };
           };
         }) clusterNodes
       );

@@ -45,7 +45,6 @@ let
             cpu_sockets = node.sockets;
             cpu_cores_per_socket = node.coresPerSocket;
             cpu_threads_per_core = node.threadsPerCore;
-            cpu_logical_count = node.cpuLogicalCount or null;
             ram_mib = node.ramMb;
           };
           slurm_features = [ ];

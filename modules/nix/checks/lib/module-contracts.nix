@@ -244,27 +244,85 @@ let
     };
   beesHybrid = beesOn {
     cpu_sockets = 1;
-    cpu_cores_per_socket = 12;
+    cpu_cores_per_socket = 8;
     cpu_threads_per_core = 2;
-    cpu_logical_count = 20;
+    cpu_efficiency_cores_per_socket = 4;
     ram_mib = 65536;
   } "btrfs";
   beesHomogeneous = beesOn {
     cpu_sockets = 2;
     cpu_cores_per_socket = 16;
     cpu_threads_per_core = 2;
-    cpu_logical_count = null;
+    cpu_efficiency_cores_per_socket = 0;
     ram_mib = 131072;
   } "btrfs";
   smallHardware = {
     cpu_sockets = 1;
     cpu_cores_per_socket = 2;
     cpu_threads_per_core = 1;
-    cpu_logical_count = null;
+    cpu_efficiency_cores_per_socket = 0;
     ram_mib = 2048;
   };
   beesSmall = beesOn smallHardware "btrfs";
   beesExt4 = beesOn smallHardware "ext4";
+  slurmInventory = {
+    hosts = {
+      controller = {
+        id = "controller";
+        hardware.ram_mib = 4096;
+      };
+      hybrid = {
+        id = "hybrid";
+        hardware = {
+          cpu_sockets = 1;
+          cpu_cores_per_socket = 8;
+          cpu_threads_per_core = 2;
+          cpu_efficiency_cores_per_socket = 4;
+          ram_mib = 65536;
+        };
+        slurm_features = [ ];
+        slurm_gres = [ ];
+        slurm_weight = 100;
+        system_reserved.memory_mib = 8192;
+      };
+    };
+    hostToCluster = {
+      controller = "fleet";
+      hybrid = "fleet";
+    };
+    clusters.fleet = {
+      id = "fleet";
+      scheduler = {
+        kind = "slurm";
+        controllers = [ "controller" ];
+        partitions.compute = {
+          nodes = [ "hybrid" ];
+          default = true;
+          max_time = "INFINITE";
+          gres = null;
+        };
+      };
+    };
+  };
+  slurm =
+    (inputs.nixpkgs.lib.nixosSystem {
+      inherit system;
+      specialArgs = {
+        host = slurmInventory.hosts.controller;
+        cluster = slurmInventory;
+      };
+      modules = [
+        (self + "/modules/services/slurm.nix")
+        {
+          boot.isContainer = true;
+          system.stateVersion = "26.05";
+          services.slurm-cluster = {
+            enable = true;
+            allowInsecureTestKey = true;
+          };
+        }
+      ];
+    }).config.services.slurm;
 
   checks = {
     intel-host-loads-intel-microcode =
@@ -506,6 +564,10 @@ let
       root.hashTableSizeMB == 2048 && lib.elemAt root.extraOptions 1 == "64";
     bees-keeps-a-minimum-hash-table = beesSmall.services.beesd.filesystems.root.hashTableSizeMB == 128;
     bees-rejects-non-btrfs-root = hasFailure "must be btrfs" beesExt4;
+    slurm-gives-jobs-the-performance-cores-and-the-unreserved-memory =
+      slurm.nodeName == [
+        "hybrid Sockets=1 CoresPerSocket=8 ThreadsPerCore=2 RealMemory=57344 Weight=100 State=UNKNOWN"
+      ];
   };
 
   failures = lib.attrNames (lib.filterAttrs (_: passed: !passed) checks);

@@ -17,7 +17,7 @@ pkgs.testers.runNixOSTest {
       cpu_sockets = 1;
       cpu_cores_per_socket = 2;
       cpu_threads_per_core = 1;
-      cpu_logical_count = null;
+      cpu_efficiency_cores_per_socket = 0;
       ram_mib = 12288;
     };
 

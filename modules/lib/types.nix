@@ -462,31 +462,14 @@ let
       cpu_sockets = mkOption { type = ints.positive; };
       cpu_cores_per_socket = mkOption { type = ints.positive; };
       cpu_threads_per_core = mkOption { type = ints.positive; };
-      cpu_logical_count = mkOption {
-        type = nullOr ints.positive;
-        default = null;
+      cpu_efficiency_cores_per_socket = mkOption {
+        type = ints.unsigned;
+        default = 0;
         description = ''
-          Discriminant for CPU topology kind:
-
-            null  -> HOMOGENEOUS. Total logical CPU count is derived as
-                     sockets * cores_per_socket * threads_per_core.
-                     cores_per_socket and threads_per_core describe every
-                     physical core on the die.
-
-            set   -> HYBRID (e.g. Intel P/E cores where E-cores lack SMT).
-                     Total logical CPU count is the value declared here,
-                     and MUST be strictly less than
-                     sockets * cores_per_socket * threads_per_core.
-                     cores_per_socket and threads_per_core describe the
-                     dominant physical core class (a best-fit hint for
-                     slurm's scheduler); slurm uses config_overrides to
-                     accept the mismatch.
-
-          The inventory loader hard-fails if:
-            - cpu_logical_count == sockets * cores_per_socket * threads_per_core
-              (redundant declaration; drop cpu_logical_count for homogeneous)
-            - cpu_logical_count >  sockets * cores_per_socket * threads_per_core
-              (physically impossible: more logical CPUs than physical threads)
+          Efficiency cores per socket of a hybrid CPU, such as the E-cores
+          of Intel processors. An efficiency core has one thread.
+          cpu_cores_per_socket and cpu_threads_per_core then describe the
+          performance cores, and Slurm gives only those to jobs.
         '';
       };
       cpu_vendor = mkOption {
@@ -667,6 +650,19 @@ let
           Names under /tmp that survive reboots and the /tmp age
           cleaner. Each /tmp/<name> is a bind mount of
           /scratch/tmp/<name>. For tools that hardcode a /tmp path.
+        '';
+      };
+    };
+  };
+
+  hostSystemReserved = submodule {
+    options = {
+      memory_mib = mkOption {
+        type = ints.positive;
+        description = ''
+          Memory that Slurm does not give to jobs. It covers the part of
+          hardware.ram_mib that the firmware and the kernel keep, and the
+          memory of everything that runs outside Slurm.
         '';
       };
     };
@@ -1017,6 +1013,11 @@ let
       slurm_weight = mkOption {
         type = ints.positive;
         default = 100;
+      };
+      system_reserved = mkOption {
+        type = nullOr hostSystemReserved;
+        default = null;
+        description = "Resources of a Slurm node that Slurm does not give to jobs.";
       };
       remote_execution_worker = mkOption {
         type = nullOr hostRemoteExecutionWorker;

@@ -167,6 +167,7 @@ in
       mkDiskoInstallerBundle
       ;
     mkHost = mkHostFn;
+    hardware = import (libDir + "/hardware.nix");
     mkRelocatedClosure = import (libDir + "/relocated-closure");
     mkForgeFlow = import (libDir + "/forge-flow.nix") {
       inherit lib;

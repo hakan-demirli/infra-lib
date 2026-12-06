@@ -388,26 +388,6 @@ let
       h.ownership.class == "personal" && h.ownership.owner == null
     ) "host '${h.id}' has ownership.class='personal' but ownership.owner is null";
 
-  hostCpuTopologyConsistency =
-    h:
-    let
-      hw = h.hardware;
-      derived = hw.cpu_sockets * hw.cpu_cores_per_socket * hw.cpu_threads_per_core;
-      explicit = hw.cpu_logical_count;
-    in
-    if explicit == null then
-      [ ]
-    else if explicit == derived then
-      [
-        "host '${h.id}' hardware.cpu_logical_count=${toString explicit} equals sockets*cores*threads (${toString derived}); drop cpu_logical_count, it is redundant"
-      ]
-    else if explicit > derived then
-      [
-        "host '${h.id}' hardware.cpu_logical_count=${toString explicit} exceeds physical topology (sockets*cores*threads=${toString derived}); a CPU cannot have more logical processors than physical threads"
-      ]
-    else
-      [ ];
-
   hostLocationSiteRef =
     h:
     optional (
@@ -566,10 +546,22 @@ let
 
   hostSlurmContract =
     h:
-    optional (
-      !elem h.id slurmPartitionHosts
-      && (h.slurm_features != [ ] || h.slurm_gres != [ ] || h.slurm_weight != 100)
-    ) "host '${h.id}' declares Slurm node attributes but is not in a Slurm partition";
+    let
+      isNode = elem h.id slurmPartitionHosts;
+      reserved = h.system_reserved;
+    in
+    concatLists [
+      (optional (
+        !isNode
+        && (h.slurm_features != [ ] || h.slurm_gres != [ ] || h.slurm_weight != 100 || reserved != null)
+      ) "host '${h.id}' declares Slurm node attributes but is not in a Slurm partition")
+      (optional (
+        isNode && reserved == null
+      ) "host '${h.id}' is a Slurm node and must declare system_reserved")
+      (optional (isNode && reserved != null && reserved.memory_mib >= h.hardware.ram_mib)
+        "host '${h.id}' system_reserved.memory_mib=${toString reserved.memory_mib} leaves no part of hardware.ram_mib=${toString h.hardware.ram_mib} to Slurm jobs"
+      )
+    ];
 
   hostVirtContract =
     h:
@@ -1310,7 +1302,6 @@ let
     (mapAttrsToList (_: ownershipTeamRef) hosts)
     (mapAttrsToList (_: ownershipMutex) hosts)
     (mapAttrsToList (_: hostOwnershipClassConsistency) hosts)
-    (mapAttrsToList (_: hostCpuTopologyConsistency) hosts)
     (mapAttrsToList (_: hostLocationSiteRef) hosts)
     (mapAttrsToList (_: hostLocationHostRef) hosts)
     (mapAttrsToList (_: hostNicNetworkRefs) hosts)

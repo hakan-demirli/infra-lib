@@ -9,7 +9,6 @@
 let
   cfg = config.services.slurm-cluster;
   ports = import ../lib/slurm-ports.nix;
-  hardware = import ../lib/hardware.nix;
   hasMungeSecret = lib.hasAttrByPath [ "sops" "secrets" "munge-key" ] config;
   clusterId =
     if host == null || cluster == null then null else (cluster.hostToCluster.${host.id} or null);
@@ -37,8 +36,7 @@ let
       sockets = node.hardware.cpu_sockets;
       coresPerSocket = node.hardware.cpu_cores_per_socket;
       threadsPerCore = node.hardware.cpu_threads_per_core;
-      cpus = hardware.logicalCpus node.hardware;
-      ramMb = node.hardware.ram_mib;
+      realMemoryMib = node.hardware.ram_mib - node.system_reserved.memory_mib;
       features = node.slurm_features;
       gres = node.slurm_gres;
       weight = node.slurm_weight;
@@ -57,11 +55,10 @@ let
     lib.concatStringsSep " " (
       [
         node.hostName
-        "CPUs=${toString node.cpus}"
         "Sockets=${toString node.sockets}"
         "CoresPerSocket=${toString node.coresPerSocket}"
         "ThreadsPerCore=${toString node.threadsPerCore}"
-        "RealMemory=${toString node.ramMb}"
+        "RealMemory=${toString node.realMemoryMib}"
       ]
       ++ lib.optional (node.features != [ ]) "Feature=${lib.concatStringsSep "," node.features}"
       ++ lib.optional (node.gres != [ ]) "Gres=${lib.concatStringsSep "," node.gres}"
@@ -202,7 +199,6 @@ in
           extraConfig = ''
             AuthType=auth/munge
             CryptoType=crypto/munge
-            SlurmdParameters=config_overrides
             ReturnToService=2
             SlurmctldPort=${toString ports.controller}
             SlurmdPort=${toString ports.node}

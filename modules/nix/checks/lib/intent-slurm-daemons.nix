@@ -35,7 +35,7 @@ let
       self = root;
     };
 
-  mkHost = id: deploymentRole: topologyRoles: ''
+  mkHost = id: deploymentRole: topologyRoles: extra: ''
     {
       id = "${id}";
       deployment_roles = [ "${deploymentRole}" ];
@@ -54,8 +54,11 @@ let
         cpu_threads_per_core = 2;
         ram_mib = 16384;
       };
+      ${extra}
     }
   '';
+
+  slurmNode = "system_reserved.memory_mib = 2048;";
 
   mkRole = id: module: ''
     {
@@ -91,10 +94,10 @@ let
       '';
       "deployment-roles/slurm-server.nix" = mkRole "slurm-server" "infra:services/slurm";
       "deployment-roles/slurm-submit.nix" = mkRole "slurm-submit" "infra:services/slurm-client";
-      "hosts/lab/ctrl.nix" = mkHost "ctrl" "slurm-server" [ "controller" ];
-      "hosts/lab/node-a.nix" = mkHost "node-a" "slurm-server" [ "compute" ];
-      "hosts/lab/node-b.nix" = mkHost "node-b" "slurm-server" nodeBRoles;
-      "hosts/lab/desk.nix" = mkHost "desk" "slurm-submit" [ "admin-client" ];
+      "hosts/lab/ctrl.nix" = mkHost "ctrl" "slurm-server" [ "controller" ] "";
+      "hosts/lab/node-a.nix" = mkHost "node-a" "slurm-server" [ "compute" ] slurmNode;
+      "hosts/lab/node-b.nix" = mkHost "node-b" "slurm-server" nodeBRoles slurmNode;
+      "hosts/lab/desk.nix" = mkHost "desk" "slurm-submit" [ "admin-client" ] "";
       "clusters/c-slurm.nix" = ''
         {
           id = "c-slurm";
