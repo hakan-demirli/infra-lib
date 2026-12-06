@@ -14,7 +14,10 @@ in
       systemd.services.rollback-root = {
         description = "Rollback btrfs root to blank snapshot";
         wantedBy = [ "initrd.target" ];
-        after = [ "dev-root_vg-root.device" ];
+        after = [
+          "dev-root_vg-root.device"
+          "systemd-hibernate-resume.service"
+        ];
         before = [ "sysroot.mount" ];
         unitConfig.DefaultDependencies = "no";
         serviceConfig.Type = "oneshot";
