@@ -8,7 +8,7 @@
   };
 
   environment.systemPackages = with pkgs; [
-    nvtopPackages.amd
+    nvtop
     libva-utils
     vulkan-tools
   ];

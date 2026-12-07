@@ -18,7 +18,7 @@
   environment = {
     sessionVariables.LIBVA_DRIVER_NAME = "iHD";
     systemPackages = with pkgs; [
-      nvtopPackages.intel
+      nvtop
       libva-utils
     ];
   };
