@@ -64,7 +64,7 @@ rec {
             };
             derp = {
               server = {
-                enable = true;
+                enabled = true;
                 region_code = "test";
                 region_id = 900;
                 private_key_path = "/var/lib/headscale/derp.key";
