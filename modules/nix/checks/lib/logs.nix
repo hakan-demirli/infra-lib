@@ -62,6 +62,7 @@ pkgs.testers.runNixOSTest {
           };
           cluster = testCluster;
         };
+        services.cluster-victorialogs.maxDiskSpaceUsage = "1GiB";
         networking.firewall.enable = lib.mkForce false;
         networking.extraHosts = hostsFile;
         virtualisation = {
@@ -125,6 +126,11 @@ pkgs.testers.runNixOSTest {
         "http://127.0.0.1:9428/select/logsql/query"
     )
     say(f"VL select probe (first 80 chars): {health[:80]!r}")
+    observability.succeed(
+        "curl -fsS http://127.0.0.1:9428/flags"
+        " | grep -E '^-retention[.]maxDiskSpaceUsageBytes=\"?(1GiB|1073741824)\"?$'"
+    )
+    say("VL drops the oldest days of logs above 1GiB")
 
     stage("INVARIANT 5: shipper NOT enabled on observability host")
     rc, _ = observability.execute("systemctl is-enabled vector.service")

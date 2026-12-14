@@ -22,6 +22,12 @@ in
       default = "30d";
       description = "How long VictoriaLogs keeps log entries. Suffix: h/d/y.";
     };
+    maxDiskSpaceUsage = lib.mkOption {
+      type = lib.types.nullOr (lib.types.strMatching "[1-9][0-9]*(KB|MB|GB|TB|KiB|MiB|GiB|TiB)?");
+      default = null;
+      example = "20GiB";
+      description = "Disk space above which VictoriaLogs drops the oldest days of logs. Null applies only the retention period.";
+    };
   };
 
   config = {
@@ -30,7 +36,10 @@ in
       listenAddress = ":${toString cfg.listenPort}";
       extraOptions = [
         "-retentionPeriod=${cfg.retentionPeriod}"
-      ];
+      ]
+      ++ lib.optional (
+        cfg.maxDiskSpaceUsage != null
+      ) "-retention.maxDiskSpaceUsageBytes=${cfg.maxDiskSpaceUsage}";
     };
 
     users.users.victorialogs = {
