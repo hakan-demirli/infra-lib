@@ -1596,6 +1596,49 @@ let
       };
     };
 
+    tailnet-peer-relay-accepts-member = {
+      desc = "a tailnet member can be a peer relay";
+      expectFail = false;
+      files = {
+        "users/inventory-user.nix" = validUser "inventory-user";
+        "deployment-roles/compute-role.nix" = validDeploymentRole "compute-role";
+        "hosts/lab/h-relay.nix" = validHost "h-relay" ''
+          tailnet_peer_relay = {
+            port = 443;
+            public_ipv4 = "192.0.2.10";
+          };
+        '';
+      };
+    };
+
+    tailnet-peer-relay-rejects-non-member = {
+      desc = "a peer relay must be a tailnet member";
+      expectFail = true;
+      files = {
+        "users/inventory-user.nix" = validUser "inventory-user";
+        "deployment-roles/compute-role.nix" = validDeploymentRole "compute-role";
+        "hosts/lab/h-relay.nix" = validHost "h-relay" ''
+          tailnet_member = false;
+          tailnet_peer_relay.port = 443;
+        '';
+      };
+    };
+
+    tailnet-peer-relay-rejects-public-ipv4-prefix = {
+      desc = "the public address of a peer relay is a single IPv4 address";
+      expectFail = true;
+      files = {
+        "users/inventory-user.nix" = validUser "inventory-user";
+        "deployment-roles/compute-role.nix" = validDeploymentRole "compute-role";
+        "hosts/lab/h-relay.nix" = validHost "h-relay" ''
+          tailnet_peer_relay = {
+            port = 443;
+            public_ipv4 = "192.0.2.0/24";
+          };
+        '';
+      };
+    };
+
     network-rejects-retired-tailnet-router = {
       desc = "a network tailnet router cannot be retired";
       expectFail = true;

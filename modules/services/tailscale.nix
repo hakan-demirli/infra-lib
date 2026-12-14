@@ -10,6 +10,7 @@ let
   hostLabels = if host == null then { } else (host.labels or { });
   authKeyDefault = (hostLabels.tailscale_auth_key or "true") == "true";
   exitNodeDefault = host != null && (host.tailnet_exit_node or false);
+  peerRelay = if host == null then null else (host.tailnet_peer_relay or null);
   impermanenceEnabled = host != null && (host.impermanence.enable or false);
   inherit (cfg) authKeyFile;
   authKeyParameters = lib.pipe cfg.authKeyParameters [
@@ -46,34 +47,70 @@ in
         Headscale approves the exit routes only for nodes with `tag:exit-node`.
       '';
     };
+    relayServerStaticEndpoints = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = lib.optional (
+        peerRelay != null && peerRelay.public_ipv4 != null
+      ) "${peerRelay.public_ipv4}:${toString peerRelay.port}";
+      description = ''
+        `ip:port` endpoints that the peer relay advertises in addition to the
+        ones it discovers. Default follows the inventory host field
+        `tailnet_peer_relay`. Headscale lets peers use the relay only when
+        the node has `tag:peer-relay`.
+      '';
+    };
   };
 
   config = {
+    assertions = [
+      {
+        assertion = cfg.relayServerStaticEndpoints == [ ] || builtins.isInt cfg.relayServerPort;
+        message = "services.tailscale.relayServerStaticEndpoints needs services.tailscale.relayServerPort to be a port.";
+      }
+    ];
+
     sops.secrets.tailscale-key = lib.mkIf cfg.useAuthKey { };
 
-    services.tailscale = {
-      enable = true;
-      authKeyFile = lib.mkIf cfg.useAuthKey config.sops.secrets.tailscale-key.path;
-      useRoutingFeatures = if cfg.advertiseExitNode then "both" else "client";
-      extraSetFlags = [ "--advertise-exit-node=${lib.boolToString cfg.advertiseExitNode}" ];
-      extraUpFlags = [
-        "--reset"
-        "--login-server=https://${cfg.loginServerHost}"
-      ];
+    services = {
+      tailscale = {
+        enable = true;
+        authKeyFile = lib.mkIf cfg.useAuthKey config.sops.secrets.tailscale-key.path;
+        useRoutingFeatures = if cfg.advertiseExitNode then "both" else "client";
+        relayServerPort = lib.mkDefault (if peerRelay == null then "" else peerRelay.port);
+        extraSetFlags = [
+          "--advertise-exit-node=${lib.boolToString cfg.advertiseExitNode}"
+          "--relay-server-static-endpoints=${lib.concatStringsSep "," cfg.relayServerStaticEndpoints}"
+        ];
+        extraUpFlags = [
+          "--reset"
+          "--login-server=https://${cfg.loginServerHost}"
+        ];
+      };
+
+      # Caddy serves HTTP/3 on UDP 443 unless the server protocols leave it out.
+      caddy.globalConfig = lib.mkIf (cfg.relayServerPort == 443 && config.services.caddy.enable) ''
+        servers {
+          protocols h1 h2
+        }
+      '';
+
+      resolved.enable = true;
     };
 
     networking = {
       firewall = {
         checkReversePath = "loose";
         trustedInterfaces = [ "tailscale0" ];
-        allowedUDPPorts = [ config.services.tailscale.port ];
+        allowedUDPPorts = [
+          config.services.tailscale.port
+        ]
+        ++ lib.optional (builtins.isInt cfg.relayServerPort) cfg.relayServerPort;
       };
 
       networkmanager.unmanaged = [ "tailscale0" ];
       networkmanager.dns = "systemd-resolved";
     };
 
-    services.resolved.enable = true;
     environment.persistence = lib.mkIf impermanenceEnabled {
       "/persist/system".directories = [
         "/var/lib/tailscale"

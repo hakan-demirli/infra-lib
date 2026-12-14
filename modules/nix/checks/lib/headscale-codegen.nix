@@ -94,6 +94,7 @@ let
     deployController = "admin-client";
     deployableHosts = [ "admin-client" ];
     tailnetExitNodes = [ "controller" ];
+    tailnetPeerRelays = [ "controller" ];
   };
   adminCodegen = self.lib.mkCodegen {
     inventory = adminInventory;
@@ -143,6 +144,12 @@ pkgs.testers.runNixOSTest {
     assert not any("autogroup:internet:*" in rule["dst"] for rule in policy["acls"]), policy
     assert admin_policy["autoApprovers"] == {"exitNode": ["tag:exit-node"]}, admin_policy
     assert admin_policy["tagOwners"]["tag:exit-node"] == ["group:admin"], admin_policy
+    assert "tag:peer-relay" not in policy["tagOwners"], policy
+    assert not any("tailscale.com/cap/relay" in grant["app"] for grant in policy["grants"]), policy
+    assert admin_policy["tagOwners"]["tag:peer-relay"] == ["group:admin"], admin_policy
+    assert {"src": ["tag:cluster-personal"], "dst": ["tag:peer-relay"], "app": {
+        "tailscale.com/cap/relay": [],
+    }} in admin_policy["grants"], admin_policy
     assert {"action": "accept", "src": ["tag:fleet-admin-client"], "dst": [
         "autogroup:internet:*",
     ]} in admin_policy["acls"], admin_policy

@@ -236,6 +236,7 @@ in
       nixCacheTag = "tag:nix-binary-cache";
       deployControllerTag = "tag:fleet-deploy-controller";
       exitNodeTag = "tag:exit-node";
+      peerRelayTag = "tag:peer-relay";
       inherit (inventory) deployController;
       fleetServicePorts = {
         logs = 9428;
@@ -254,6 +255,8 @@ in
       ) (attrValues hosts);
       hasAdminClients = adminClientHosts != [ ];
       hasExitNodes = (inventory.tailnetExitNodes or [ ]) != [ ];
+      peerRelays = inventory.tailnetPeerRelays or [ ];
+      hasPeerRelays = peerRelays != [ ];
       exporterPortMap = import ./exporter-ports.nix;
       isMonitoredHost =
         h:
@@ -347,6 +350,9 @@ in
         }
         // optionalAttrs hasExitNodes {
           ${exitNodeTag} = [ "group:admin" ];
+        }
+        // optionalAttrs hasPeerRelays {
+          ${peerRelayTag} = [ "group:admin" ];
         };
 
       adminRule = {
@@ -738,7 +744,12 @@ in
             ];
           };
         }
-      ];
+      ]
+      ++ optional hasPeerRelays {
+        src = unique (map (hid: broadTagOf inventory.hostToCluster.${hid}) peerRelays);
+        dst = [ peerRelayTag ];
+        app."tailscale.com/cap/relay" = [ ];
+      };
 
       autoApprovers =
         optionalAttrs (subnetRoutes != [ ]) {

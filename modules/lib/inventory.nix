@@ -635,6 +635,12 @@ let
       h.tailnet_exit_node && !h.tailnet_member
     ) "host '${h.id}' sets tailnet_exit_node but is not a tailnet member";
 
+  hostTailnetPeerRelayContract =
+    h:
+    optional (
+      h.tailnet_peer_relay != null && !h.tailnet_member
+    ) "host '${h.id}' sets tailnet_peer_relay but is not a tailnet member";
+
   hostDeploymentRoleRefs =
     h:
     map (
@@ -1351,6 +1357,7 @@ let
     (mapAttrsToList (_: hostRemoteExecutionWorkerContract) hosts)
     (mapAttrsToList (_: hostVirtContract) hosts)
     (mapAttrsToList (_: hostTailnetExitNodeContract) hosts)
+    (mapAttrsToList (_: hostTailnetPeerRelayContract) hosts)
     (mapAttrsToList (_: teamMemberRefs) explicitTeams)
     (mapAttrsToList (_: teamMaintainerRefs) explicitTeams)
     (mapAttrsToList (_: clusterOwnershipRefs) explicitClusters)
@@ -1420,6 +1427,9 @@ let
     deployableHosts = attrNames deployableHosts;
     tailnetExitNodes = attrNames (
       filterAttrs (_: h: h.tailnet_exit_node && h.state != "retired") hosts
+    );
+    tailnetPeerRelays = attrNames (
+      filterAttrs (_: h: h.tailnet_peer_relay != null && h.state != "retired") hosts
     );
     deployController = if deployControllers == [ ] then null else head deployControllers;
 

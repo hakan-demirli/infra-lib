@@ -35,6 +35,7 @@ let
   metricsTag = "tag:metrics";
   nixCacheTag = "tag:nix-binary-cache";
   deployControllerTag = "tag:fleet-deploy-controller";
+  peerRelayTag = "tag:peer-relay";
   inherit (inventory) deployController;
   fleetServicePorts = {
     logs = 9428;
@@ -137,7 +138,8 @@ let
     roleTags
     ++ optional (isMonitoredHost hosts.${hid}) metricsTag
     ++ optional clusterHasController nixCacheTag
-    ++ optional (hid == deployController) deployControllerTag;
+    ++ optional (hid == deployController) deployControllerTag
+    ++ optional ((hosts.${hid}.tailnet_peer_relay or null) != null) peerRelayTag;
 
   hostPolicyTags = mapAttrs (hid: _: policyTagsOfHost hid) hosts;
 

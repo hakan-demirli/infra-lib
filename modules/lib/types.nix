@@ -720,6 +720,25 @@ let
     };
   };
 
+  hostTailnetPeerRelay = submodule {
+    options = {
+      port = mkOption {
+        type = port;
+        description = "UDP port of the relay. The host opens it outside the tailnet, because peers reach the relay over the underlay.";
+      };
+      public_ipv4 = mkOption {
+        type = nullOr ip4Address;
+        default = null;
+        description = ''
+          Public IPv4 address that a 1:1 NAT maps to the host. The relay
+          advertises it with the port. Set it when the relay cannot discover
+          the address itself: Tailscale reads only the AWS metadata service
+          and STUN replies from the DERP regions.
+        '';
+      };
+    };
+  };
+
   location = submodule {
     options = {
       kind = mkOption {
@@ -1062,6 +1081,15 @@ let
         type = bool;
         default = false;
         description = "Whether the host offers its internet uplink to admin clients of the tailnet.";
+      };
+      tailnet_peer_relay = mkOption {
+        type = nullOr hostTailnetPeerRelay;
+        default = null;
+        description = ''
+          Relays tailnet traffic over UDP for peers that cannot connect
+          directly. Peers try the relay before DERP when they connect to a
+          host of the relay's cluster.
+        '';
       };
       deploy = mkOption {
         type = submodule {

@@ -96,6 +96,35 @@ let
       advertiseExitNode = true;
     };
   };
+  tailscalePeerRelay =
+    evalModuleOn
+      {
+        tailnet_peer_relay = {
+          port = 443;
+          public_ipv4 = "192.0.2.10";
+        };
+      }
+      "/modules/services/tailscale.nix"
+      {
+        imports = [ inputs.sops-nix.nixosModules.sops ];
+        networking.useHostResolvConf = lib.mkForce false;
+        services = {
+          caddy.enable = true;
+          tailscale = {
+            loginServerHost = "headscale.example";
+            useAuthKey = false;
+          };
+        };
+      };
+  tailscaleStaticEndpointsWithoutRelay = evalModule "/modules/services/tailscale.nix" {
+    imports = [ inputs.sops-nix.nixosModules.sops ];
+    networking.useHostResolvConf = lib.mkForce false;
+    services.tailscale = {
+      loginServerHost = "headscale.example";
+      useAuthKey = false;
+      relayServerStaticEndpoints = [ "192.0.2.10:443" ];
+    };
+  };
   mungeSops = evalModule "/modules/services/munge-sops.nix" (
     { lib, ... }:
     {
@@ -485,12 +514,37 @@ let
       && !lib.hasInfix "cat /run/keys/tailscale" tailscaleAutoconnect.script
       && !lib.any (lib.hasPrefix "--advertise-tags") tailscaleAuth.services.tailscale.extraUpFlags;
     tailscale-exit-node-is-declared =
-      tailscaleAuth.services.tailscale.extraSetFlags == [ "--advertise-exit-node=false" ]
+      tailscaleAuth.services.tailscale.extraSetFlags == [
+        "--advertise-exit-node=false"
+        "--relay-server-static-endpoints="
+      ]
       && tailscaleAuth.services.tailscale.useRoutingFeatures == "client"
-      && tailscaleExitNode.services.tailscale.extraSetFlags == [ "--advertise-exit-node=true" ]
+      &&
+        tailscaleExitNode.services.tailscale.extraSetFlags == [
+          "--advertise-exit-node=true"
+          "--relay-server-static-endpoints="
+        ]
       && tailscaleExitNode.services.tailscale.useRoutingFeatures == "both"
       && tailscaleExitNode.boot.kernel.sysctl."net.ipv4.conf.all.forwarding"
       && tailscaleExitNode.boot.kernel.sysctl."net.ipv6.conf.all.forwarding";
+    tailscale-peer-relay-is-declared =
+      tailscaleAuth.services.tailscale.relayServerPort == ""
+      && tailscaleAuth.networking.firewall.allowedUDPPorts == [ 41641 ]
+      && tailscalePeerRelay.services.tailscale.relayServerPort == 443
+      &&
+        tailscalePeerRelay.services.tailscale.extraSetFlags == [
+          "--advertise-exit-node=false"
+          "--relay-server-static-endpoints=192.0.2.10:443"
+        ]
+      &&
+        tailscalePeerRelay.networking.firewall.allowedUDPPorts == [
+          443
+          41641
+        ];
+    tailscale-peer-relay-keeps-udp-443-from-caddy =
+      lib.hasInfix "protocols h1 h2" tailscalePeerRelay.services.caddy.globalConfig
+      && !lib.hasInfix "protocols" tailscaleAuth.services.caddy.globalConfig;
+    tailscale-rejects-static-endpoints-without-relay = hasFailure "relayServerStaticEndpoints needs" tailscaleStaticEndpointsWithoutRelay;
     munge-sops-uses-owned-runtime-key =
       mungeSops.services.munge.password == "/run/munge/munge.key"
       && lib.elem "sops-install-secrets.service" mungeService.after
