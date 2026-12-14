@@ -244,6 +244,11 @@ in
       systemd.services.slurmctld = lib.mkIf isMaster {
         wants = [ "slurmdbd.service" ];
         after = [ "slurmdbd.service" ];
+        # slurmdbd sends no readiness notification, and slurmctld exits while slurmdbd converts its database after an upgrade.
+        serviceConfig = {
+          Restart = "on-failure";
+          RestartSec = "10s";
+        };
       };
 
       environment.etc."munge/munge.key" = lib.mkIf (!hasMungeSecret && cfg.allowInsecureTestKey) {

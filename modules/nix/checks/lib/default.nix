@@ -23,6 +23,9 @@
   slurm-switch-keeps-jobs = import ./slurm-switch-keeps-jobs.nix { inherit pkgs; };
   slurm-rebooted-node-returns = import ./slurm-rebooted-node-returns.nix { inherit pkgs; };
   slurm-accounting = import ./slurm-accounting.nix { inherit pkgs; };
+  slurm-controller-returns-after-crash = import ./slurm-controller-returns-after-crash.nix {
+    inherit pkgs;
+  };
   slurm-job-confinement = import ./slurm-job-confinement.nix { inherit pkgs; };
   slurm-smaller-node-stays-out = import ./slurm-smaller-node-stays-out.nix { inherit pkgs; };
   origin-loader = import ./origin-loader.nix { inherit pkgs; };
