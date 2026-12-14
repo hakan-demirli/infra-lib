@@ -116,6 +116,22 @@ let
           };
         };
       };
+  firewallOutsideTailnet = {
+    networking.firewall = {
+      allowedTCPPorts = [ 22 ];
+      allowedUDPPortRanges = [
+        {
+          from = 60000;
+          to = 60010;
+        }
+      ];
+      interfaces = {
+        tailscale0.allowedTCPPorts = [ 9100 ];
+        eth0.allowedUDPPorts = [ 443 ];
+      };
+    };
+  };
+  tailnetOnlyPorts = evalModule "/modules/common/tailnet-only-ports.nix" firewallOutsideTailnet;
   tailscaleStaticEndpointsWithoutRelay = evalModule "/modules/services/tailscale.nix" {
     imports = [ inputs.sops-nix.nixosModules.sops ];
     networking.useHostResolvConf = lib.mkForce false;
@@ -545,6 +561,25 @@ let
       lib.hasInfix "protocols h1 h2" tailscalePeerRelay.services.caddy.globalConfig
       && !lib.hasInfix "protocols" tailscaleAuth.services.caddy.globalConfig;
     tailscale-rejects-static-endpoints-without-relay = hasFailure "relayServerStaticEndpoints needs" tailscaleStaticEndpointsWithoutRelay;
+    cluster-firewall-lists-ports-open-outside-tailnet =
+      tailnetOnlyPorts.cluster.firewall.openOutsideTailnet == {
+        TCP = [
+          {
+            from = 22;
+            to = 22;
+          }
+        ];
+        UDP = [
+          {
+            from = 443;
+            to = 443;
+          }
+          {
+            from = 60000;
+            to = 60010;
+          }
+        ];
+      };
     munge-sops-uses-owned-runtime-key =
       mungeSops.services.munge.password == "/run/munge/munge.key"
       && lib.elem "sops-install-secrets.service" mungeService.after
