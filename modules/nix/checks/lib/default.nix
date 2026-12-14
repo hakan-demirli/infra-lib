@@ -95,6 +95,7 @@
   oci-security-list = import ./oci-security-list.nix { inherit pkgs self; };
   bootstrap-tag = import ./bootstrap-tag.nix { inherit pkgs; };
   headscale-deleted-node = import ./headscale-deleted-node.nix { inherit pkgs; };
+  headscale-retired-node = import ./headscale-retired-node.nix { inherit pkgs; };
   taildrive = import ./taildrive.nix { inherit pkgs; };
   harmonia = import ./harmonia.nix { inherit pkgs; };
   buildbarn = import ./buildbarn.nix { inherit pkgs; };

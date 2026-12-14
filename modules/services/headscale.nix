@@ -12,7 +12,10 @@ let
   impermanenceEnabled = host != null && (host.impermanence.enable or false);
 in
 {
-  imports = [ ./headscale-users.nix ];
+  imports = [
+    ./headscale-users.nix
+    ./headscale-retired-nodes.nix
+  ];
 
   options.services.headscale-server = {
     enable = lib.mkOption {
@@ -109,6 +112,11 @@ in
         headscale-users = {
           enable = true;
           usersFile = "${aclPkg}/users";
+        };
+
+        headscale-retired-nodes = {
+          enable = true;
+          hostsFile = "${aclPkg}/retired-hosts";
         };
       };
 

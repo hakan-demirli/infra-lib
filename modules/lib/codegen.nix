@@ -379,6 +379,8 @@ in
         )
       );
 
+      retiredHostIds = attrNames (filterAttrs (_: tailnetPolicy.isRetiredHost) hosts);
+
       policyFile = headscalePolicy.write {
         inherit pkgs policy;
         name = "policy.hujson";
@@ -404,12 +406,17 @@ in
     pkgs.runCommand "headscale-acl"
       {
         users = concatMapStrings (user: "${user}\n") policyUsers;
-        passAsFile = [ "users" ];
+        retiredHosts = concatMapStrings (id: "${id}\n") retiredHostIds;
+        passAsFile = [
+          "users"
+          "retiredHosts"
+        ];
       }
       ''
         mkdir -p "$out"
         cp ${policyFile} "$out/policy.hujson"
         cp "$usersPath" "$out/users"
+        cp "$retiredHostsPath" "$out/retired-hosts"
       '';
 
   hostNetFacts = mapAttrs (_: h: {

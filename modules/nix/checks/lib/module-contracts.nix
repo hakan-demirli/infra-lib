@@ -686,6 +686,21 @@ let
         };
       }
     );
+    headscale-retired-nodes-disabled-payload = hasFailure "payload is configured" (
+      evalModule "/modules/services/headscale-retired-nodes.nix" {
+        services.headscale-retired-nodes.hostsFile = "/etc/headscale-retired-hosts";
+      }
+    );
+    headscale-retired-nodes-requires-headscale =
+      hasFailure "requires hostsFile and services.headscale.enable"
+        (
+          evalModule "/modules/services/headscale-retired-nodes.nix" {
+            services.headscale-retired-nodes = {
+              enable = true;
+              hostsFile = "/etc/headscale-retired-hosts";
+            };
+          }
+        );
     auto-upgrade-disabled-payload = hasFailure "payload is configured" (
       evalModule "/modules/common/auto-upgrade.nix" {
         cluster.autoUpgrade.flake = "github:example/fleet";
