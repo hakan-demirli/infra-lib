@@ -25,6 +25,9 @@ let
   accountingDatabase = "slurm_acct_db";
   accountingDatabaseSocket = "/run/mysqld/mysqld.sock";
   accountingBufferPoolMib = lib.min 4096 (host.hardware.ram_mib / 4);
+  tailnetUnits = lib.optional (
+    config.services.tailscale.enable && config.services.tailscale.authKeyFile != null
+  ) "tailscaled-autoconnect.service";
 
   nodeAttrsFor =
     hostId:
@@ -234,7 +237,8 @@ in
 
       systemd.services.slurmd = lib.mkIf isCompute {
         requires = [ "munged.service" ];
-        after = [ "munged.service" ];
+        wants = tailnetUnits;
+        after = [ "munged.service" ] ++ tailnetUnits;
       };
 
       systemd.services.slurmctld = lib.mkIf isMaster {
