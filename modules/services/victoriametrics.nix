@@ -55,6 +55,43 @@ let
     }
   ) buildbarnMonitoring.roles;
 
+  serviceMetrics = {
+    harmonia = {
+      module = "infra:services/harmonia";
+      port = 5101;
+    };
+    victorialogs = {
+      module = "infra:services/victorialogs";
+      port = 9428;
+    };
+    victoriametrics = {
+      module = "infra:services/victoriametrics";
+      port = 8428;
+    };
+  };
+  runsModule =
+    module: h:
+    lib.any (role: elem module ((cluster.deploymentRoles or { }).${role}.modules or [ ])) (
+      h.deployment_roles or [ ]
+    );
+  serviceJobs = lib.concatLists (
+    lib.mapAttrsToList (
+      name: service:
+      let
+        targets = lib.attrNames (lib.filterAttrs (_: runsModule service.module) scrapeableHosts);
+      in
+      lib.optional (targets != [ ]) {
+        job_name = name;
+        scrape_interval = "30s";
+        static_configs = [
+          {
+            targets = map (id: "${qualify id}:${toString service.port}") targets;
+          }
+        ];
+      }
+    ) serviceMetrics
+  );
+
   mkScrapeJob =
     exporter:
     let
@@ -119,7 +156,8 @@ let
         cluster = "fleet";
       };
     };
-    scrape_configs = (lib.concatMap mkScrapeJob deployedExporters) ++ buildbarnJobs ++ extraJobs;
+    scrape_configs =
+      (lib.concatMap mkScrapeJob deployedExporters) ++ buildbarnJobs ++ serviceJobs ++ extraJobs;
   };
 
   scrapeConfigFile = pkgs.writeText "vm-scrape.yml" (builtins.toJSON scrapeConfig);

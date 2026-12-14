@@ -8,10 +8,12 @@ let
   vmImpermanence = import ./lib/vm-impermanence.nix { inherit inputs; };
 
   testCluster = {
+    deploymentRoles.observability.modules = [ "infra:services/victoriametrics" ];
     hosts = {
       observability = {
         id = "observability";
         state = "provisioned";
+        deployment_roles = [ "observability" ];
         monitoring = {
           enabled = true;
           exporters = [ "node" ];
@@ -212,6 +214,15 @@ pkgs.testers.runNixOSTest {
     assert proxied_doc.get("status") == "success", f"FAIL: Grafana proxy did not return success: {proxied_doc!r}"
     assert proxied_doc["data"]["result"], "FAIL: Grafana proxy returned empty series"
     say(f"Grafana proxy series count: {len(proxied_doc['data']['result'])}")
+
+    stage("INVARIANT 6: VictoriaMetrics scrapes the services of its deployment role")
+    observability.wait_until_succeeds(
+        "curl -fsS --get http://127.0.0.1:8428/api/v1/query"
+        " --data-urlencode 'query=vm_data_size_bytes{job=\"victoriametrics\",instance=\"observability:8428\"}'"
+        " | grep -q vm_data_size_bytes",
+        timeout=120,
+    )
+    say("VictoriaMetrics stores its own metrics")
 
     stage(f"DONE in {time.time() - t0:.1f}s")
     print("OBSERVABILITY VERIFICATIONS PASSED")
