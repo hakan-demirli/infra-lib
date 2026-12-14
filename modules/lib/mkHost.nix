@@ -56,6 +56,7 @@ let
     (libRoot + "/modules/common/vector-shipper.nix")
     (libRoot + "/modules/common/sshd.nix")
     (libRoot + "/modules/common/overlays.nix")
+    (libRoot + "/modules/common/oci-security-list.nix")
     (libRoot + "/modules/system/boot")
     (libRoot + "/modules/system/impermanence.nix")
     (libRoot + "/modules/system/ephemeral-root.nix")

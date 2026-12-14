@@ -4,11 +4,9 @@ with types;
 let
   mac = strMatching "^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$";
   ip4 = strMatching "^([0-9]{1,3}\\.){3}[0-9]{1,3}(/[0-9]{1,2})?$";
-  ip4Address =
-    let
-      octet = "(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])";
-    in
-    strMatching "^(${octet}\\.){3}${octet}$";
+  ip4Octet = "(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])";
+  ip4Address = strMatching "^(${ip4Octet}\\.){3}${ip4Octet}$";
+  ip4Prefix = strMatching "^(${ip4Octet}\\.){3}${ip4Octet}/(3[0-2]|[12]?[0-9])$";
   ip6 = strMatching "^[0-9a-fA-F:]+(/[0-9]{1,3})?$";
   slug = strMatching "^[a-z0-9][a-z0-9_-]*$";
   hostId = strMatching "^[a-z][a-z0-9-]*[a-z0-9]$";
@@ -739,6 +737,23 @@ let
     };
   };
 
+  hostOci = submodule {
+    options = {
+      region = mkOption {
+        type = strMatching "^[a-z]+(-[a-z]+)+-[0-9]+$";
+        description = "OCI region of the host, such as `eu-zurich-1`.";
+      };
+      security_list = mkOption {
+        type = strMatching "^ocid1\\.securitylist\\.[a-z0-9]+\\.[a-z0-9-]*(\\.[a-z0-9-]+)?\\.[a-z0-9]+$";
+        description = "OCID of the security list of the host's subnet. Its ingress rules follow the NixOS firewall of the host.";
+      };
+      vcn_cidr = mkOption {
+        type = ip4Prefix;
+        description = "IPv4 prefix of the VCN. The security list accepts ICMP destination unreachable messages from it.";
+      };
+    };
+  };
+
   location = submodule {
     options = {
       kind = mkOption {
@@ -1090,6 +1105,11 @@ let
           directly. Peers try the relay before DERP when they connect to a
           host of the relay's cluster.
         '';
+      };
+      oci = mkOption {
+        type = nullOr hostOci;
+        default = null;
+        description = "Oracle Cloud network resources of the host, when location.provider is `oracle`.";
       };
       deploy = mkOption {
         type = submodule {

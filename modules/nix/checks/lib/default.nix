@@ -89,6 +89,7 @@
   subnet-route-access = import ./subnet-route-access.nix { inherit pkgs self; };
   exit-node-access = import ./exit-node-access.nix { inherit pkgs self inputs; };
   peer-relay-access = import ./peer-relay-access.nix { inherit pkgs self inputs; };
+  oci-security-list = import ./oci-security-list.nix { inherit pkgs self; };
   bootstrap-tag = import ./bootstrap-tag.nix { inherit pkgs; };
   taildrive = import ./taildrive.nix { inherit pkgs; };
   harmonia = import ./harmonia.nix { inherit pkgs; };

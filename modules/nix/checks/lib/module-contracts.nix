@@ -132,6 +132,41 @@ let
     };
   };
   tailnetOnlyPorts = evalModule "/modules/common/tailnet-only-ports.nix" firewallOutsideTailnet;
+  ociHost = {
+    id = "oci-host";
+    oci = {
+      region = "eu-zurich-1";
+      security_list = "ocid1.securitylist.oc1.eu-zurich-1.example";
+      vcn_cidr = "10.0.0.0/16";
+    };
+  };
+  ociSecurityList =
+    evalModuleOn ociHost "/modules/common/oci-security-list.nix"
+      firewallOutsideTailnet;
+  ociSecurityListWithFailedAssertion = evalModuleOn ociHost "/modules/common/oci-security-list.nix" {
+    assertions = [
+      {
+        assertion = false;
+        message = "test assertion";
+      }
+    ];
+  };
+  ociSecurityListWithoutOci = evalModule "/modules/common/oci-security-list.nix" { };
+  ociRule =
+    description: rule:
+    {
+      description = "Managed by NixOS: ${description}";
+      sourceType = "CIDR_BLOCK";
+      isStateless = false;
+    }
+    // rule;
+  ociPortRule =
+    protocol: options: min: max:
+    ociRule "networking.firewall of oci-host" {
+      inherit protocol;
+      source = "0.0.0.0/0";
+      ${options}.destinationPortRange = { inherit min max; };
+    };
   tailscaleStaticEndpointsWithoutRelay = evalModule "/modules/services/tailscale.nix" {
     imports = [ inputs.sops-nix.nixosModules.sops ];
     networking.useHostResolvConf = lib.mkForce false;
@@ -580,6 +615,29 @@ let
           }
         ];
       };
+    oci-security-list-follows-the-firewall =
+      ociSecurityList.cluster.oci.ingressRules == [
+        (ociPortRule "6" "tcpOptions" 22 22)
+        (ociPortRule "17" "udpOptions" 443 443)
+        (ociPortRule "17" "udpOptions" 60000 60010)
+        (ociRule "path MTU discovery" {
+          protocol = "1";
+          source = "0.0.0.0/0";
+          icmpOptions = {
+            type = 3;
+            code = 4;
+          };
+        })
+        (ociRule "destination unreachable inside the VCN" {
+          protocol = "1";
+          source = "10.0.0.0/16";
+          icmpOptions.type = 3;
+        })
+      ];
+    oci-security-list-needs-passing-assertions =
+      !(builtins.tryEval ociSecurityListWithFailedAssertion.cluster.oci.ingressRules).success;
+    oci-security-list-needs-oci =
+      !(builtins.tryEval ociSecurityListWithoutOci.cluster.oci.ingressRules).success;
     munge-sops-uses-owned-runtime-key =
       mungeSops.services.munge.password == "/run/munge/munge.key"
       && lib.elem "sops-install-secrets.service" mungeService.after

@@ -169,6 +169,7 @@ in
     mkHost = mkHostFn;
     hardware = import (libDir + "/hardware.nix");
     mkRelocatedClosure = import (libDir + "/relocated-closure");
+    mkOciSecurityList = import (libDir + "/oci-security-list");
     mkForgeFlow = import (libDir + "/forge-flow.nix") {
       inherit lib;
       inherit (inputs) nixbot;

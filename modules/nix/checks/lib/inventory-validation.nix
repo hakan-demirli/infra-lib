@@ -285,6 +285,26 @@ let
       }
     '';
 
+  ociHostFiles =
+    {
+      provider ? ''"oracle"'',
+      region ? ''"eu-zurich-1"'',
+      securityList ? ''"ocid1.securitylist.oc1.eu-zurich-1.aaaaaaaaexample"'',
+      vcnCidr ? ''"10.0.0.0/16"'',
+    }:
+    {
+      "users/inventory-user.nix" = validUser "inventory-user";
+      "deployment-roles/compute-role.nix" = validDeploymentRole "compute-role";
+      "hosts/lab/h-oci.nix" = validHost "h-oci" ''
+        location.provider = ${provider};
+        oci = {
+          region = ${region};
+          security_list = ${securityList};
+          vcn_cidr = ${vcnCidr};
+        };
+      '';
+    };
+
   routedHostFiles =
     {
       router ? validHost "h-router" "",
@@ -1622,6 +1642,44 @@ let
           tailnet_peer_relay.port = 443;
         '';
       };
+    };
+
+    oci-accepts-oracle-host = {
+      desc = "an Oracle host can declare the OCI security list of its subnet";
+      expectFail = false;
+      files = ociHostFiles { };
+    };
+
+    oci-accepts-security-list-with-extra-segment = {
+      desc = "a security list OCID may carry the optional extra segment";
+      expectFail = false;
+      files = ociHostFiles {
+        securityList = ''"ocid1.securitylist.oc1.eu-zurich-1.future.aaaaaaaaexample"'';
+      };
+    };
+
+    oci-rejects-other-provider = {
+      desc = "only an Oracle host can declare OCI resources";
+      expectFail = true;
+      files = ociHostFiles { provider = "null"; };
+    };
+
+    oci-rejects-other-resource = {
+      desc = "the security list of a host is a security list OCID";
+      expectFail = true;
+      files = ociHostFiles { securityList = ''"ocid1.instance.oc1.eu-zurich-1.aaaaaaaaexample"''; };
+    };
+
+    oci-rejects-vcn-without-prefix = {
+      desc = "the VCN of a host is an IPv4 prefix";
+      expectFail = true;
+      files = ociHostFiles { vcnCidr = ''"10.0.0.0"''; };
+    };
+
+    oci-rejects-malformed-region = {
+      desc = "the region of a host is an OCI region name";
+      expectFail = true;
+      files = ociHostFiles { region = ''"Zurich"''; };
     };
 
     tailnet-peer-relay-rejects-public-ipv4-prefix = {

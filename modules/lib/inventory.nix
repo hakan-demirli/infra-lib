@@ -641,6 +641,12 @@ let
       h.tailnet_peer_relay != null && !h.tailnet_member
     ) "host '${h.id}' sets tailnet_peer_relay but is not a tailnet member";
 
+  hostOciContract =
+    h:
+    optional (
+      h.oci != null && h.location.provider != "oracle"
+    ) "host '${h.id}' sets oci but location.provider is not 'oracle'";
+
   hostDeploymentRoleRefs =
     h:
     map (
@@ -1358,6 +1364,7 @@ let
     (mapAttrsToList (_: hostVirtContract) hosts)
     (mapAttrsToList (_: hostTailnetExitNodeContract) hosts)
     (mapAttrsToList (_: hostTailnetPeerRelayContract) hosts)
+    (mapAttrsToList (_: hostOciContract) hosts)
     (mapAttrsToList (_: teamMemberRefs) explicitTeams)
     (mapAttrsToList (_: teamMaintainerRefs) explicitTeams)
     (mapAttrsToList (_: clusterOwnershipRefs) explicitClusters)
