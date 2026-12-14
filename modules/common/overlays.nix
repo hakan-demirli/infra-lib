@@ -1,6 +1,3 @@
 _: {
-  nixpkgs.overlays = [
-    (_final: _prev: {
-    })
-  ];
+  nixpkgs.overlays = [ (import ./overlay.nix) ];
 }
