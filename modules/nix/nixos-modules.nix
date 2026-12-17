@@ -34,6 +34,7 @@ _: {
     system-gnupg = ../system/gnupg.nix;
     system-locale = ../system/locale.nix;
     system-v4l2loopback = ../system/v4l2loopback.nix;
+    system-x86-emulation = ../system/x86-emulation.nix;
     system-fpga = ../system/fpga;
     system-origin-loader = ../system/origin-loader;
     system-builds-slice = ../system/builds-slice.nix;
