@@ -256,8 +256,11 @@ pkgs.runCommand "deployment-role-secrets"
       || fail "scn1: mode field not wired"
     echo "$scn1Json" | grep -q '"key":"munge_key"' \
       || fail "scn1: source_key not mapped to .key"
-    echo "$scn1Json" | grep -q "$bucketsRoot/secrets/deployment-roles/with-bucket.yml" \
-      || fail "scn1: sopsFile does not point at the bucket fixture (got: $scn1Json)"
+    scn1SopsFile=$(echo "$scn1Json" | grep -o '"sopsFile":"[^"]*"' | cut -d '"' -f 4)
+    [[ $(dirname "$scn1SopsFile") == "$NIX_STORE" && $scn1SopsFile == *-with-bucket.yml ]] \
+      || fail "scn1: sopsFile is not a store copy of the bucket alone (got: $scn1SopsFile)"
+    cmp -s "$scn1SopsFile" "$bucketsRoot/secrets/deployment-roles/with-bucket.yml" \
+      || fail "scn1: sopsFile content differs from the bucket fixture"
     pass "scn1: deployment role with secret_paths + bucket -> entry materialised, all fields correct"
 
     echo "scn2: threw=$scn2Threw"
@@ -282,8 +285,11 @@ pkgs.runCommand "deployment-role-secrets"
       || fail "scn5: cluster.secret_paths.munge-key not materialised"
     echo "$scn5Json" | grep -q '"path":"/etc/munge/munge.key"' \
       || fail "scn5: cluster munge-key path not wired"
-    echo "$scn5Json" | grep -q "$clusterBucketsRoot/secrets/clusters/lab-fpga.yml" \
-      || fail "scn5: cluster sopsFile does not point at secrets/clusters/<cid>.yml; got: $scn5Json"
+    scn5SopsFile=$(echo "$scn5Json" | grep -o '"sopsFile":"[^"]*"' | cut -d '"' -f 4)
+    [[ $(dirname "$scn5SopsFile") == "$NIX_STORE" && $scn5SopsFile == *-lab-fpga.yml ]] \
+      || fail "scn5: cluster sopsFile is not a store copy of the bucket alone (got: $scn5SopsFile)"
+    cmp -s "$scn5SopsFile" "$clusterBucketsRoot/secrets/clusters/lab-fpga.yml" \
+      || fail "scn5: cluster sopsFile content differs from secrets/clusters/<cid>.yml"
     pass "scn5: cluster.secret_paths -> entry from secrets/clusters/<cid>.yml"
 
     echo "scn6: $scn6Json"

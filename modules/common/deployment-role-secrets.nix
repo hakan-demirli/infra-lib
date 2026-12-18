@@ -20,11 +20,16 @@ let
         Add the sops file or drop the declaration.
       ''
     else
+      let
+        bucket = builtins.path {
+          path = bucketPath;
+          name = "${srcId}.yml";
+        };
+      in
       mapAttrsToList (name: spec: {
-        inherit name spec;
+        inherit name spec bucket;
         sourceKind = kind;
         sourceId = srcId;
-        bucket = bucketPath;
       }) paths;
 
   deploymentRoleEntries =
