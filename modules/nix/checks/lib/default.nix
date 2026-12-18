@@ -1,6 +1,5 @@
 {
   pkgs,
-  cephPkgs ? pkgs,
   self,
   inputs,
   ...
@@ -64,13 +63,13 @@
   };
   headscale-policy = import ./headscale-policy.nix { inherit pkgs self; };
   headscale-codegen = import ./headscale-codegen.nix { inherit pkgs self; };
-  slurm-on-cephfs-job-roundtrip = import ./slurm-on-cephfs-job-roundtrip.nix { pkgs = cephPkgs; };
+  slurm-on-cephfs-job-roundtrip = import ./slurm-on-cephfs-job-roundtrip.nix { inherit pkgs; };
   slurm-on-cephfs-output-readable-from-other-compute =
     import ./slurm-on-cephfs-output-readable-from-other-compute.nix
-      { pkgs = cephPkgs; };
+      { inherit pkgs; };
   slurm-on-cephfs-concurrent-jobs-dont-interfere =
     import ./slurm-on-cephfs-concurrent-jobs-dont-interfere.nix
-      { pkgs = cephPkgs; };
+      { inherit pkgs; };
   slurm-ha-shared-queue-state = import ./slurm-ha-shared-queue-state.nix { inherit pkgs; };
   slurm-ha-failover-on-primary-death = import ./slurm-ha-failover-on-primary-death.nix {
     inherit pkgs;
@@ -101,7 +100,7 @@
   buildbarn = import ./buildbarn.nix { inherit pkgs; };
   forgejo = import ./forgejo.nix { inherit pkgs inputs; };
   cephfs = import ./cephfs.nix {
-    pkgs = cephPkgs;
+    inherit pkgs;
     inherit self;
   };
   dev-fpga = import ./dev-fpga.nix { inherit pkgs self inputs; };
@@ -118,30 +117,30 @@
   home-revision-metrics = import ./home-revision-metrics.nix { inherit pkgs; };
   slurm-metrics = import ./slurm-metrics.nix { inherit pkgs self inputs; };
   cephfs-replicated-read-cross-client = import ./cephfs-replicated-read-cross-client.nix {
-    pkgs = cephPkgs;
+    inherit pkgs;
   };
   cephfs-fsync-durability-across-graceful-shutdown =
     import ./cephfs-fsync-durability-across-graceful-shutdown.nix
-      { pkgs = cephPkgs; };
+      { inherit pkgs; };
   cephfs-fsync-durability-across-hard-crash = import ./cephfs-fsync-durability-across-hard-crash.nix {
-    pkgs = cephPkgs;
+    inherit pkgs;
   };
   cephfs-writes-available-with-one-storage-down =
     import ./cephfs-writes-available-with-one-storage-down.nix
-      { pkgs = cephPkgs; };
+      { inherit pkgs; };
   cephfs-blocks-writes-when-min-size-violated =
     import ./cephfs-blocks-writes-when-min-size-violated.nix
-      { pkgs = cephPkgs; };
+      { inherit pkgs; };
   cephfs-mon-rejoin-after-graceful-shutdown = import ./cephfs-mon-rejoin-after-graceful-shutdown.nix {
-    pkgs = cephPkgs;
+    inherit pkgs;
   };
   cephfs-mon-rejoin-after-hard-crash = import ./cephfs-mon-rejoin-after-hard-crash.nix {
-    pkgs = cephPkgs;
+    inherit pkgs;
   };
   cephfs-osd-rejoin-after-graceful-shutdown = import ./cephfs-osd-rejoin-after-graceful-shutdown.nix {
-    pkgs = cephPkgs;
+    inherit pkgs;
   };
   cephfs-osd-rejoin-after-hard-crash = import ./cephfs-osd-rejoin-after-hard-crash.nix {
-    pkgs = cephPkgs;
+    inherit pkgs;
   };
 }

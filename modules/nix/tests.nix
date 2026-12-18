@@ -4,14 +4,9 @@
     { pkgs, system, ... }:
     let
       testPkgs = (pkgs.extend (import ../common/overlay.nix)).extend (import ./checks/lib/vm-harness.nix);
-      cephPkgs = testPkgs.extend (
-        _final: _prev: {
-          inherit (inputs.nixpkgs-ceph.legacyPackages.${system}) ceph;
-        }
-      );
       testSuite = import ./checks/lib {
         pkgs = testPkgs;
-        inherit inputs cephPkgs;
+        inherit inputs;
         inherit (inputs) self;
       };
       fleetRootKey = "ssh-ed25519 AAAA-fleet-admin";

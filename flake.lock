@@ -152,22 +152,6 @@
         "type": "github"
       }
     },
-    "nixpkgs-ceph": {
-      "locked": {
-        "lastModified": 1782604749,
-        "narHash": "sha256-lklHtL+Su8MyB5U+wj/URZI/Nn64a7VXp4T1hHZR6l8=",
-        "owner": "NixOS",
-        "repo": "nixpkgs",
-        "rev": "892439827cd72d4a390a3f341f19c2a0224b83b0",
-        "type": "github"
-      },
-      "original": {
-        "owner": "NixOS",
-        "repo": "nixpkgs",
-        "rev": "892439827cd72d4a390a3f341f19c2a0224b83b0",
-        "type": "github"
-      }
-    },
     "nur": {
       "inputs": {
         "flake-parts": [
@@ -201,7 +185,6 @@
         "nixbot": "nixbot",
         "nixos-hardware": "nixos-hardware",
         "nixpkgs": "nixpkgs",
-        "nixpkgs-ceph": "nixpkgs-ceph",
         "nur": "nur",
         "sops-nix": "sops-nix",
         "srvos": "srvos"

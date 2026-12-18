@@ -15,13 +15,11 @@ let
     osd0 = {
       name = "0";
       ip = "192.168.1.1";
-      key = "AQBCEJNa3s8nHRAANvdsr93KqzBznuIWm2gOGg==";
       uuid = "55ba2294-3e24-478f-bee0-9dca4c231dd9";
     };
     osd1 = {
       name = "1";
       ip = "192.168.1.2";
-      key = "AQBEEJNac00kExAAXEgy943BGyOpVH1LLlHafQ==";
       uuid = "5e97a838-85b6-43b0-8950-cb56d554d1e5";
     };
     computeIps = {
@@ -174,6 +172,8 @@ let
     };
 
     boot = {
+      # Like server-base: kernel clients need Linux 7.0 for the aes256k keys of Ceph 20.2.4.
+      kernelPackages = pkgs.linuxPackages_latest;
       kernelModules = [ "ceph" ];
       supportedFilesystems = [ "ceph" ];
     };
@@ -231,24 +231,26 @@ pkgs.testers.runNixOSTest {
         storage_b.succeed("cp /tmp/shared/ceph.client.admin.keyring /etc/ceph")
 
     with subtest("bootstrap osd-0 on storage_a"):
+        osd0_key = storage_a.succeed("ceph-authtool --gen-print-key").strip()
         storage_a.succeed(
             "mkfs.xfs /dev/vdb",
             "mkdir -p /var/lib/ceph/osd/ceph-${cfg.osd0.name}",
             "mount /dev/vdb /var/lib/ceph/osd/ceph-${cfg.osd0.name}",
-            "ceph-authtool --create-keyring /var/lib/ceph/osd/ceph-${cfg.osd0.name}/keyring --name osd.${cfg.osd0.name} --add-key ${cfg.osd0.key}",
-            'echo \'{"cephx_secret": "${cfg.osd0.key}"}\' | ceph osd new ${cfg.osd0.uuid} -i -',
+            f"ceph-authtool --create-keyring /var/lib/ceph/osd/ceph-${cfg.osd0.name}/keyring --name osd.${cfg.osd0.name} --add-key {osd0_key}",
+            f'echo \'{{"cephx_secret": "{osd0_key}"}}\' | ceph osd new ${cfg.osd0.uuid} -i -',
             "ceph-osd -i ${cfg.osd0.name} --mkfs --osd-uuid ${cfg.osd0.uuid}",
             "chown -R ceph:ceph /var/lib/ceph/osd",
             "systemctl start ceph-osd-${cfg.osd0.name}",
         )
 
     with subtest("bootstrap osd-1 on storage_b"):
+        osd1_key = storage_b.succeed("ceph-authtool --gen-print-key").strip()
         storage_b.succeed(
             "mkfs.xfs /dev/vdb",
             "mkdir -p /var/lib/ceph/osd/ceph-${cfg.osd1.name}",
             "mount /dev/vdb /var/lib/ceph/osd/ceph-${cfg.osd1.name}",
-            "ceph-authtool --create-keyring /var/lib/ceph/osd/ceph-${cfg.osd1.name}/keyring --name osd.${cfg.osd1.name} --add-key ${cfg.osd1.key}",
-            'echo \'{"cephx_secret": "${cfg.osd1.key}"}\' | ceph osd new ${cfg.osd1.uuid} -i -',
+            f"ceph-authtool --create-keyring /var/lib/ceph/osd/ceph-${cfg.osd1.name}/keyring --name osd.${cfg.osd1.name} --add-key {osd1_key}",
+            f'echo \'{{"cephx_secret": "{osd1_key}"}}\' | ceph osd new ${cfg.osd1.uuid} -i -',
             "ceph-osd -i ${cfg.osd1.name} --mkfs --osd-uuid ${cfg.osd1.uuid}",
             "chown -R ceph:ceph /var/lib/ceph/osd",
             "systemctl start ceph-osd-${cfg.osd1.name}",

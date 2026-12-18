@@ -17,17 +17,14 @@ let
     };
     osd0 = {
       name = "0";
-      key = "AQBCEJNa3s8nHRAANvdsr93KqzBznuIWm2gOGg==";
       uuid = "55ba2294-3e24-478f-bee0-9dca4c231dd9";
     };
     osd1 = {
       name = "1";
-      key = "AQBEEJNac00kExAAXEgy943BGyOpVH1LLlHafQ==";
       uuid = "5e97a838-85b6-43b0-8950-cb56d554d1e5";
     };
     osd2 = {
       name = "2";
-      key = "AQBFEJNa3s8nHRAANvdsr93KqzBznuIWm2gOGh==";
       uuid = "6a97a838-85b6-43b0-8950-cb56d554d1e6";
     };
     monHostCsv = lib.concatStringsSep "," [
@@ -192,6 +189,8 @@ let
         firewall.enable = false;
       };
       boot = {
+        # Like server-base: kernel clients need Linux 7.0 for the aes256k keys of Ceph 20.2.4.
+        kernelPackages = pkgs.linuxPackages_latest;
         kernelModules = [ "ceph" ];
         supportedFilesystems = [ "ceph" ];
       };
@@ -294,11 +293,12 @@ let
 
     with subtest("[cluster fixture] bring up 3 OSDs"):
         osds = [
-            (storage_a, "${cfg.osd0.name}", "${cfg.osd0.uuid}", "${cfg.osd0.key}"),
-            (storage_b, "${cfg.osd1.name}", "${cfg.osd1.uuid}", "${cfg.osd1.key}"),
-            (storage_c, "${cfg.osd2.name}", "${cfg.osd2.uuid}", "${cfg.osd2.key}"),
+            (storage_a, "${cfg.osd0.name}", "${cfg.osd0.uuid}"),
+            (storage_b, "${cfg.osd1.name}", "${cfg.osd1.uuid}"),
+            (storage_c, "${cfg.osd2.name}", "${cfg.osd2.uuid}"),
         ]
-        for node, name, uuid, key in osds:
+        for node, name, uuid in osds:
+            key = node.succeed("ceph-authtool --gen-print-key").strip()
             node.succeed(
                 f"umount /var/lib/ceph/osd/ceph-{name} 2>/dev/null || true",
                 "mkfs.xfs -f /dev/vdb",
