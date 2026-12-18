@@ -267,10 +267,13 @@ in
             || (
               host.disko != null
               && host.disko.managed
-              && host.disko.layout == "btrfs-lvm"
+              && lib.elem host.disko.layout [
+                "btrfs-lvm"
+                "btrfs-single"
+              ]
               && hostImpermanence.rollback_backend == "btrfs"
             );
-          message = "host '${host.id}': enabled impermanence requires rollback_backend=btrfs and managed disko.layout=btrfs-lvm.";
+          message = "host '${host.id}': enabled impermanence requires rollback_backend=btrfs and managed disko.layout=btrfs-lvm or btrfs-single.";
         }
         {
           assertion =

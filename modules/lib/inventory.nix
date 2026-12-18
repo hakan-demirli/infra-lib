@@ -466,12 +466,18 @@ let
     h:
     let
       i = h.impermanence;
-      supportedLayout = h.disko != null && h.disko.managed && h.disko.layout == "btrfs-lvm";
+      supportedLayout =
+        h.disko != null
+        && h.disko.managed
+        && elem h.disko.layout [
+          "btrfs-lvm"
+          "btrfs-single"
+        ];
     in
     concatLists [
       (optional (
         i.enable && !supportedLayout
-      ) "host '${h.id}' enables impermanence but does not use managed btrfs-lvm")
+      ) "host '${h.id}' enables impermanence but does not use managed btrfs-lvm or btrfs-single")
       (optional (
         !i.enable && (i.persisted_paths != [ ] || i.persisted_files != [ ] || i.home_mode != "persist-all")
       ) "host '${h.id}' configures impermanence payload while impermanence.enable=false")

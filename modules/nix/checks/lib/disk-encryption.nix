@@ -5,8 +5,8 @@
 }:
 let
   inherit (pkgs) lib;
-  encrypted = import ./lib/encrypted-host.nix { inherit pkgs self inputs; };
-  inherit (encrypted) passphrase luksDevice;
+  installed = import ./lib/installed-host.nix { inherit pkgs self inputs; };
+  inherit (installed) passphrase luksDevice;
   pin = "418265";
   wrongPin = "000000";
 in
@@ -14,8 +14,8 @@ pkgs.testers.runNixOSTest {
   name = "disk-encryption";
   globalTimeout = 600;
 
-  nodes.machine = encrypted.mkNode {
-    host = encrypted.mkHost {
+  nodes.machine = installed.mkNode {
+    host = installed.mkHost {
       layout = "btrfs-lvm";
       unlock = "tpm2-pin";
       swapSize = "4G";
@@ -29,16 +29,16 @@ pkgs.testers.runNixOSTest {
   testScript =
     { nodes, ... }:
     let
-      target = encrypted.specialisationPaths nodes.machine;
+      target = installed.specialisationPaths nodes.machine;
       rollbackAfter =
-        nodes.machine.specialisation.encrypted.configuration.boot.initrd.systemd.services.rollback-root.after;
+        nodes.machine.specialisation.installed.configuration.boot.initrd.systemd.services.rollback-root.after;
     in
     assert lib.elem "systemd-hibernate-resume.service" rollbackAfter;
     ''
       import json
       from datetime import timedelta
 
-      ${encrypted.pythonHelpers}
+      ${installed.pythonHelpers}
 
       zero_pcr = "0" * 64
 
@@ -68,7 +68,7 @@ pkgs.testers.runNixOSTest {
       machine.wait_for_unit("multi-user.target", timeout=120)
 
       with subtest("disko formats the encrypted layout with the passphrase from stdin"):
-          format_target(machine, "${target.disko}")
+          format_encrypted_target(machine, "${target.disko}")
           machine.succeed("test \"$(findmnt -n -o SOURCE /mnt)\" = '/dev/mapper/root_vg-root[/root]'")
           machine.succeed("test \"$(lvs --noheadings -o lv_name root_vg | tr -d ' ' | sort | paste -sd,)\" = root,swap")
           machine.fail("test -e /dev/disk/by-partlabel/disk-main-swap")

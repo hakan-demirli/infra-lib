@@ -4,12 +4,12 @@
   inputs,
 }:
 let
-  encrypted = import ./lib/encrypted-host.nix { inherit pkgs self inputs; };
-  inherit (encrypted) passphrase luksDevice;
+  installed = import ./lib/installed-host.nix { inherit pkgs self inputs; };
+  inherit (installed) passphrase luksDevice;
   mkNode =
     layout:
-    encrypted.mkNode {
-      host = encrypted.mkHost {
+    installed.mkNode {
+      host = installed.mkHost {
         inherit layout;
         unlock = "passphrase";
       };
@@ -28,11 +28,11 @@ pkgs.testers.runNixOSTest {
   testScript =
     { nodes, ... }:
     let
-      btrfs = encrypted.specialisationPaths nodes.btrfs;
-      ext4 = encrypted.specialisationPaths nodes.ext4;
+      btrfs = installed.specialisationPaths nodes.btrfs;
+      ext4 = installed.specialisationPaths nodes.ext4;
     in
     ''
-      ${encrypted.pythonHelpers}
+      ${installed.pythonHelpers}
 
       cases = [
           (btrfs, "${btrfs.disko}", "${btrfs.unmount}", "${btrfs.toplevel}", "/dev/mapper/cryptroot[/root]"),
@@ -44,7 +44,7 @@ pkgs.testers.runNixOSTest {
       with subtest("disko puts the root file system inside LUKS"):
           for machine, disko, unmount, toplevel, root in cases:
               machine.wait_for_unit("multi-user.target", timeout=120)
-              format_target(machine, disko)
+              format_encrypted_target(machine, disko)
               machine.succeed(f"test \"$(findmnt -n -o SOURCE /mnt)\" = '{root}'")
               boot_target(machine, unmount, toplevel)
 

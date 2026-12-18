@@ -541,7 +541,7 @@ let
     };
 
     impermanence-requires-supported-layout = {
-      desc = "enabled impermanence requires managed btrfs-lvm";
+      desc = "enabled impermanence requires managed btrfs-lvm or btrfs-single";
       expectFail = true;
       files = {
         "users/inventory-user.nix" = validUser "inventory-user";
@@ -550,6 +550,23 @@ let
           disko = {
             root_disk = "/dev/vda";
             layout = "ext4-single";
+            managed = true;
+          };
+          impermanence.enable = true;
+        '';
+      };
+    };
+
+    impermanence-accepts-btrfs-single = {
+      desc = "enabled impermanence accepts managed btrfs-single";
+      expectFail = false;
+      files = {
+        "users/inventory-user.nix" = validUser "inventory-user";
+        "deployment-roles/compute-role.nix" = validDeploymentRole "compute-role";
+        "hosts/lab/h-impermanent.nix" = validHost "h-impermanent" ''
+          disko = {
+            root_disk = "/dev/vda";
+            layout = "btrfs-single";
             managed = true;
           };
           impermanence.enable = true;

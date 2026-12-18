@@ -2,6 +2,7 @@
   lib,
   device,
   swapSize ? "0G",
+  separateHome ? false,
   encryption ? null,
 }:
 let
@@ -43,30 +44,7 @@ in
           content = luks.wrap encryption {
             type = "btrfs";
             extraArgs = [ "-f" ];
-            subvolumes = {
-              "/root" = {
-                mountpoint = "/";
-                mountOptions = [
-                  "compress=zstd"
-                  "noatime"
-                ];
-              };
-              "/root-blank" = { };
-              "/nix" = {
-                mountpoint = "/nix";
-                mountOptions = [
-                  "compress=zstd"
-                  "noatime"
-                ];
-              };
-              "/persist" = {
-                mountpoint = "/persist";
-                mountOptions = [
-                  "compress=zstd"
-                  "noatime"
-                ];
-              };
-            };
+            subvolumes = import ../_btrfs-subvolumes.nix { inherit lib separateHome; };
           };
         };
       };

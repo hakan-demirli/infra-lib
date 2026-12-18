@@ -16,6 +16,7 @@
   disko-installer-console = import ./disko-installer-console.nix { inherit pkgs self inputs; };
   disk-encryption = import ./disk-encryption.nix { inherit pkgs self inputs; };
   disk-encryption-layouts = import ./disk-encryption-layouts.nix { inherit pkgs self inputs; };
+  impermanence-rollback = import ./impermanence-rollback.nix { inherit pkgs self inputs; };
   boot-policy = import ./boot-policy.nix { inherit pkgs self inputs; };
   boot-assessment = import ./boot-assessment.nix { inherit pkgs self; };
   fleet-upgrade = import ./fleet-upgrade.nix { inherit pkgs self; };

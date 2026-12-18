@@ -15,24 +15,25 @@ rec {
   mkHost =
     {
       layout,
-      unlock,
+      unlock ? null,
       swapSize ? "1G",
       impermanence ? false,
+      homeMode ? if impermanence then "ephemeral" else "persist-all",
       hibernation ? false,
     }:
     {
-      id = "encrypted-${layout}";
+      id = "${if unlock == null then "plain" else "encrypted"}-${layout}";
       disko = {
         root_disk = rootDisk;
         inherit layout;
         managed = true;
         swap_size = swapSize;
-        encryption = { inherit unlock; };
-      };
+      }
+      // lib.optionalAttrs (unlock != null) { encryption = { inherit unlock; }; };
       impermanence = {
         enable = impermanence;
         rollback_backend = "btrfs";
-        home_mode = if impermanence then "ephemeral" else "persist-all";
+        home_mode = homeMode;
         persisted_paths = [ ];
         persisted_files = [ ];
       };
@@ -104,8 +105,13 @@ rec {
         pkgs.tpm2-tools
       ];
 
-      specialisation.encrypted.configuration = {
+      specialisation.installed.configuration = {
         imports = hostModules;
+
+        # systemd-boot starts the installed system from the ESP of the test
+        # VM, which the installed system does not mount, so it cannot bless
+        # its boot entry.
+        boot.loader.systemd-boot.bootCounting.enable = lib.mkForce false;
 
         virtualisation = {
           useDefaultFilesystems = false;
@@ -139,6 +145,9 @@ rec {
 
   pythonHelpers = ''
     def format_target(machine, disko):
+        machine.succeed(f"{disko} >&2")
+
+    def format_encrypted_target(machine, disko):
         machine.succeed(f"printf '%s\\n' ${passphrase} ${passphrase} | {disko} >&2")
         machine.succeed("cryptsetup isLuks --type luks2 ${luksDevice}")
 
@@ -153,7 +162,7 @@ rec {
   specialisationPaths =
     config:
     let
-      target = config.specialisation.encrypted.configuration;
+      target = config.specialisation.installed.configuration;
     in
     {
       disko = target.system.build.diskoScript;

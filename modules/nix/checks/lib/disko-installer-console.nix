@@ -5,15 +5,15 @@
 }:
 let
   inherit (pkgs) lib;
-  encrypted = import ./lib/encrypted-host.nix { inherit pkgs self inputs; };
-  inherit (encrypted) passphrase luksDevice;
-  host = encrypted.mkHost {
+  installed = import ./lib/installed-host.nix { inherit pkgs self inputs; };
+  inherit (installed) passphrase luksDevice;
+  host = installed.mkHost {
     layout = "btrfs-lvm";
     unlock = "tpm2-pin";
     impermanence = true;
   };
   targetSystem =
-    (encrypted.evalHost host [
+    (installed.evalHost host [
       {
         boot.loader = {
           grub.enable = false;
@@ -36,9 +36,9 @@ pkgs.testers.runNixOSTest {
       config = {
         _module.args.installer = {
           hostId = host.id;
-          expectedDisk = encrypted.rootDisk;
+          expectedDisk = installed.rootDisk;
           inherit targetSystem;
-          diskoScript = encrypted.diskoScript host;
+          diskoScript = installed.diskoScript host;
         };
 
         boot.initrd.systemd.services.assemble-installer-squashfs.enable = false;

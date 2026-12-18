@@ -944,7 +944,7 @@ let
         default = "persist-all";
         description = ''
           How user $HOME survives the boot-time root wipe. Enabled
-          impermanence currently requires the btrfs-lvm layout.
+          impermanence requires the btrfs-lvm or btrfs-single layout.
 
           "persist-all" (DEFAULT)
               /home is its own btrfs subvolume, untouched by rollback-root.

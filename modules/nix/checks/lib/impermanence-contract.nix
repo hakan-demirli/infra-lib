@@ -172,9 +172,13 @@ let
     map (file: file.filePath) evaluated.config.environment.persistence."/persist/system".files;
 
   evalLayout =
-    homeMode:
+    {
+      layout,
+      homeMode,
+      enable ? true,
+    }:
     (lib.evalModules {
-      specialArgs.host = mkHost { inherit homeMode; };
+      specialArgs.host = mkHost { inherit enable homeMode layout; };
       modules = [
         {
           options.disko.devices = lib.mkOption {
@@ -182,11 +186,46 @@ let
             default = { };
           };
         }
-        (self + "/modules/system/disko/btrfs-lvm.nix")
+        (self + "/modules/system/disko/${layout}.nix")
       ];
     }).config.disko.devices;
 
-  hasHome = devices: devices.lvm_vg.root_vg.lvs.root.content.subvolumes ? "/home";
+  rootSubvolumes = {
+    btrfs-lvm = devices: devices.lvm_vg.root_vg.lvs.root.content.subvolumes;
+    btrfs-single = devices: devices.disk.main.content.partitions.root.content.subvolumes;
+  };
+  hasHome =
+    layout: homeMode:
+    (rootSubvolumes.${layout} (evalLayout {
+      inherit layout homeMode;
+    }))
+      ? "/home";
+
+  btrfsSingle = evalImpermanence { host = mkHost { layout = "btrfs-single"; }; };
+  ext4Single = evalImpermanence { host = mkHost { layout = "ext4-single"; }; };
+  btrfsSingleWithoutImpermanence = evalLayout {
+    layout = "btrfs-single";
+    homeMode = "persist-all";
+    enable = false;
+  };
+
+  rollbackFor =
+    device:
+    (evalImpermanence {
+      extraModule = {
+        imports = [ (self + "/modules/system/ephemeral-root.nix") ];
+        fileSystems."/" = {
+          inherit device;
+          fsType = "btrfs";
+        };
+      };
+    }).config.boot.initrd.systemd.services.rollback-root;
+  rollbackUsesRootDevice =
+    device: unit:
+    let
+      rollback = rollbackFor device;
+    in
+    lib.elem unit rollback.after && lib.hasInfix "subvol=/ ${device} /mnt" rollback.script;
   persistedSystemFiles = map (
     file: file.filePath
   ) valid.config.environment.persistence."/persist/system".files;
@@ -240,11 +279,35 @@ let
         "test-user-a"
         "test-user-b"
       ];
-    persist-all-has-separate-home = hasHome (evalLayout "persist-all");
-    selective-has-ephemeral-home = !hasHome (evalLayout "selective");
-    ephemeral-has-ephemeral-home = !hasHome (evalLayout "ephemeral");
-    user-managed-has-ephemeral-home = !hasHome (evalLayout "user-managed");
-  };
+    btrfs-single-has-no-contract-failure =
+      !lib.any (lib.hasPrefix "host 'test-host':") (failedMessages btrfsSingle);
+    ext4-single-fails = hasFailure "managed disko.layout=btrfs-lvm or btrfs-single" ext4Single;
+    btrfs-single-without-impermanence-has-no-home-subvolume =
+      !(rootSubvolumes.btrfs-single btrfsSingleWithoutImpermanence ? "/home");
+    rollback-mounts-the-lvm-root = rollbackUsesRootDevice "/dev/root_vg/root" "dev-root_vg-root.device";
+    rollback-mounts-the-partition-root = rollbackUsesRootDevice "/dev/disk/by-partlabel/disk-main-root" "dev-disk-by\\x2dpartlabel-disk\\x2dmain\\x2droot.device";
+  }
+  // lib.listToAttrs (
+    lib.concatMap
+      (
+        layout:
+        map
+          (homeMode: {
+            name = "${layout}-${homeMode}-home-subvolume";
+            value = hasHome layout homeMode == (homeMode == "persist-all");
+          })
+          [
+            "persist-all"
+            "selective"
+            "ephemeral"
+            "user-managed"
+          ]
+      )
+      [
+        "btrfs-lvm"
+        "btrfs-single"
+      ]
+  );
 
   failures = lib.attrNames (lib.filterAttrs (_: passed: !passed) checks);
 in

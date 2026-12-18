@@ -1,11 +1,14 @@
 {
+  config,
   lib,
+  utils,
   host ? null,
   ...
 }:
 let
   hi = if host == null then null else (host.impermanence or null);
   gate = hi != null && (hi.enable or false) && (hi.rollback_backend or "tmpfs") == "btrfs";
+  rootDevice = config.fileSystems."/".device;
 in
 {
   config = lib.mkIf gate {
@@ -15,7 +18,7 @@ in
         description = "Rollback btrfs root to blank snapshot";
         wantedBy = [ "initrd.target" ];
         after = [
-          "dev-root_vg-root.device"
+          "${utils.escapeSystemdPath rootDevice}.device"
           "systemd-hibernate-resume.service"
         ];
         before = [ "sysroot.mount" ];
@@ -25,7 +28,7 @@ in
           set -euo pipefail
 
           mkdir -p /mnt
-          mount -t btrfs -o subvol=/ /dev/root_vg/root /mnt
+          mount -t btrfs -o subvol=/ ${lib.escapeShellArg rootDevice} /mnt
 
           delete_subvolume_tree() {
             local target="$1"
