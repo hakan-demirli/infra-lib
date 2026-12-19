@@ -23,8 +23,8 @@ let
         (root + "/modules/${relative}/default.nix")
       ];
 
-  resolveModule =
-    ref:
+  findModule =
+    describe: ref:
     let
       candidates = moduleCandidates ref;
       hit = findFirst pathExists null candidates;
@@ -33,10 +33,12 @@ let
       hit
     else
       throw ''
-        mkHost: cannot resolve explicit module reference '${ref}'.
+        mkHost: ${describe ref}
         Searched:
         ${concatStringsSep "\n" (map (p: "  - ${toString p}") candidates)}
       '';
+
+  resolveModule = findModule (ref: "cannot resolve explicit module reference '${ref}'.");
 
   baseLinuxModules = [
     inputs.sops-nix.nixosModules.sops
@@ -65,12 +67,7 @@ let
     (libRoot + "/modules/system/home-storage")
   ];
 
-  srvosIfServer =
-    host:
-    let
-      isServer = elem host.location.kind [ "rack" ];
-    in
-    optional isServer inputs.srvos.nixosModules.server;
+  srvosIfServer = host: optional (host.location.kind == "rack") inputs.srvos.nixosModules.server;
 
   baseDarwinModules = optional (inputs ? nix-darwin) (
     libRoot + "/modules/common/host-identity-darwin.nix"
@@ -79,30 +76,20 @@ let
   deploymentRoleModulesFor =
     host:
     let
-      sortedDeploymentRoles = sort lessThan host.deployment_roles;
       resolveForDeploymentRole =
-        deploymentRoleId: ref:
-        let
-          candidates = moduleCandidates ref;
-          hit = findFirst pathExists null candidates;
-        in
-        if hit != null then
-          hit
-        else
-          throw ''
-            mkHost: host '${host.id}' deployment role '${deploymentRoleId}' references module '${ref}' which does not exist.
-            Searched:
-            ${concatStringsSep "\n" (map (p: "  - ${toString p}") candidates)}
-          '';
-      resolved = concatMap (
         deploymentRoleId:
-        let
-          spec = inventory.deploymentRoles.${deploymentRoleId};
-        in
-        map (resolveForDeploymentRole deploymentRoleId) spec.modules
-      ) sortedDeploymentRoles;
+        findModule (
+          ref:
+          "host '${host.id}' deployment role '${deploymentRoleId}' references module '${ref}' which does not exist."
+        );
     in
-    unique resolved;
+    unique (
+      concatMap (
+        deploymentRoleId:
+        map (resolveForDeploymentRole deploymentRoleId)
+          inventory.deploymentRoles.${deploymentRoleId}.modules
+      ) (sort lessThan host.deployment_roles)
+    );
 
   hostOverride =
     host:
@@ -151,52 +138,60 @@ let
       else
         throw "mkHost: host '${host.id}' declares labels.nixos_hardware='${quirk}' but nixos-hardware has no such path (${toString p}).";
 
+  specialArgsFor = host: {
+    inherit inputs self host;
+    cluster = inventory;
+    hostName = host.id;
+  };
+
+  sharedHostFacts = [
+    "id"
+    "deployment_roles"
+    "topology_roles"
+    "hardware"
+    "location"
+    "ownership"
+    "lifecycle"
+    "asset"
+    "labels"
+    "cluster"
+  ];
+
+  linuxHostFacts = sharedHostFacts ++ [
+    "nics"
+    "bmc"
+    "disko"
+    "ceph"
+    "local_storage"
+    "boot"
+    "impermanence"
+    "bgp"
+    "slurm_features"
+    "slurm_gres"
+    "slurm_weight"
+  ];
+
+  linuxHostModules =
+    host:
+    mainboardModule host
+    ++ nixosHardwareModule host
+    ++ deploymentRoleModulesFor host
+    ++ hostOverride host;
+
   buildNixos =
     host:
     inputs.nixpkgs.lib.nixosSystem {
       system = host.hardware.arch;
-      specialArgs = {
-        inherit inputs self;
-        cluster = inventory;
-        inherit host;
-        hostName = host.id;
-      };
+      specialArgs = specialArgsFor host;
       modules =
         baseLinuxModules
         ++ srvosIfServer host
-        ++ mainboardModule host
-        ++ nixosHardwareModule host
-        ++ deploymentRoleModulesFor host
-        ++ hostOverride host
+        ++ linuxHostModules host
         ++ [
-          (_: {
-            cluster.host = {
-              inherit (host)
-                id
-                deployment_roles
-                topology_roles
-                hardware
-                location
-                ownership
-                lifecycle
-                asset
-                nics
-                bmc
-                disko
-                ceph
-                local_storage
-                boot
-                impermanence
-                labels
-                bgp
-                slurm_features
-                slurm_gres
-                slurm_weight
-                ;
-              inherit (host) cluster;
-            };
+          {
+            cluster.host = getAttrs linuxHostFacts host;
             system.configurationRevision = self.rev or self.dirtyRev or self.narHash or null;
-          })
+          }
         ];
     };
 
@@ -207,35 +202,13 @@ let
     else
       inputs.nix-darwin.lib.darwinSystem {
         system = host.hardware.arch;
-        specialArgs = {
-          inherit inputs self;
-          cluster = inventory;
-          inherit host;
-          hostName = host.id;
-        };
+        specialArgs = specialArgsFor host;
         modules =
           baseDarwinModules
           ++ mainboardModule host
           ++ deploymentRoleModulesFor host
           ++ hostOverride host
-          ++ [
-            (_: {
-              cluster.host = {
-                inherit (host)
-                  id
-                  deployment_roles
-                  topology_roles
-                  hardware
-                  location
-                  ownership
-                  lifecycle
-                  asset
-                  labels
-                  ;
-                inherit (host) cluster;
-              };
-            })
-          ];
+          ++ [ { cluster.host = getAttrs sharedHostFacts host; } ];
       };
 
   isNixosHost = h: h.hardware.os == "linux";
@@ -254,28 +227,19 @@ let
     h:
     !(elem h.state [
       "retired"
-      "decommissioned"
       "planned"
     ]);
 
+  buildableHosts = isKind: filterAttrs (_: h: isKind h && buildable h) inventory.hosts;
 in
 {
   inherit mkHost resolveModule;
 
-  nixosConfigurations = mapAttrs (_: mkHost) (
-    filterAttrs (_: h: isNixosHost h && buildable h) inventory.hosts
-  );
+  nixosConfigurations = mapAttrs (_: mkHost) (buildableHosts isNixosHost);
 
-  darwinConfigurations = mapAttrs (_: mkHost) (
-    filterAttrs (_: h: isDarwinHost h && buildable h) inventory.hosts
-  );
+  darwinConfigurations = mapAttrs (_: mkHost) (buildableHosts isDarwinHost);
 
   nixosModules = mapAttrs (_: host: {
-    imports =
-      baseLinuxModules
-      ++ mainboardModule host
-      ++ nixosHardwareModule host
-      ++ deploymentRoleModulesFor host
-      ++ hostOverride host;
-  }) (filterAttrs (_: h: isNixosHost h && buildable h) inventory.hosts);
+    imports = baseLinuxModules ++ linuxHostModules host;
+  }) (buildableHosts isNixosHost);
 }
