@@ -5,6 +5,7 @@
 }:
 let
   cfg = config.services.cluster-harmonia;
+  ports = import ../lib/fleet-ports.nix;
 in
 {
   options.services.cluster-harmonia = {
@@ -64,14 +65,14 @@ in
         services.harmonia.cache = {
           enable = true;
           signKeyPaths = [ keyPath ];
-          settings.bind = "[::]:5101";
+          settings.bind = "[::]:${toString ports.nixCache}";
         };
 
         networking.firewall =
           if cfg.firewallInterface == null then
-            { allowedTCPPorts = [ 5101 ]; }
+            { allowedTCPPorts = [ ports.nixCache ]; }
           else
-            { interfaces.${cfg.firewallInterface}.allowedTCPPorts = [ 5101 ]; };
+            { interfaces.${cfg.firewallInterface}.allowedTCPPorts = [ ports.nixCache ]; };
       }
 
       (lib.mkIf useSops {

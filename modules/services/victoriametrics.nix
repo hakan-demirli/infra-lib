@@ -12,6 +12,7 @@ let
   impermanenceEnabled = host != null && (host.impermanence.enable or false);
 
   exporterPortMap = import ../lib/exporter-ports.nix;
+  ports = import ../lib/fleet-ports.nix;
 
   multiPathExporters = {
     slurm = [
@@ -134,7 +135,7 @@ in
   options.services.cluster-victoriametrics = {
     listenPort = lib.mkOption {
       type = lib.types.port;
-      default = 8428;
+      default = ports.metricsQuery;
     };
     retentionPeriod = lib.mkOption {
       type = lib.types.str;

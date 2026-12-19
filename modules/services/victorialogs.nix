@@ -6,6 +6,7 @@
 }:
 let
   cfg = config.services.cluster-victorialogs;
+  ports = import ../lib/fleet-ports.nix;
   impermanenceEnabled = host != null && (host.impermanence.enable or false);
 in
 {
@@ -14,7 +15,7 @@ in
   options.services.cluster-victorialogs = {
     listenPort = lib.mkOption {
       type = lib.types.port;
-      default = 9428;
+      default = ports.logs;
     };
     retentionPeriod = lib.mkOption {
       type = lib.types.str;

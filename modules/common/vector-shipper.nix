@@ -13,6 +13,8 @@ let
     mkIf
     ;
 
+  ports = import ../lib/fleet-ports.nix;
+
   obsHosts = filter (h: elem "mgmt-observability" (h.deployment_roles or [ ])) (
     attrValues (cluster.hosts or { })
   );
@@ -46,7 +48,7 @@ in
         sinks.victorialogs = {
           type = "http";
           inputs = [ "label" ];
-          uri = "http://${obsTarget}:9428/insert/jsonline?_stream_fields=host,unit&_msg_field=message&_time_field=timestamp";
+          uri = "http://${obsTarget}:${toString ports.logs}/insert/jsonline?_stream_fields=host,unit&_msg_field=message&_time_field=timestamp";
           method = "post";
           encoding = {
             codec = "json";

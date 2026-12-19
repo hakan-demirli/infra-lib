@@ -7,6 +7,7 @@
 }:
 let
   cfg = config.services.cluster-vmalert;
+  ports = import ../lib/fleet-ports.nix;
 
   ruleFiles =
     if !builtins.pathExists cfg.ruleDir then
@@ -43,7 +44,7 @@ in
     };
     datasourceUrl = lib.mkOption {
       type = lib.types.str;
-      default = "http://127.0.0.1:8428";
+      default = "http://127.0.0.1:${toString ports.metricsQuery}";
       description = "VictoriaMetrics (Prometheus-compatible) datasource.";
     };
     notifierUrl = lib.mkOption {

@@ -7,6 +7,7 @@
 }:
 let
   cfg = config.services.fleet-deploy-controller;
+  ports = import ../lib/fleet-ports.nix;
   stateDirectory = "/var/lib/fleet-deploy";
   metricsDirectory = "/var/lib/prometheus-node-exporter-textfiles";
   historyLength = 1000;
@@ -295,7 +296,7 @@ in
     };
     listenPort = lib.mkOption {
       type = lib.types.port;
-      default = 5102;
+      default = ports.deployPlan;
     };
     push = {
       sshKeyFile = lib.mkOption {
