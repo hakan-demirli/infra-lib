@@ -9,7 +9,7 @@ _: {
     extraArgs = [
       "--sort-by-rss"
       "--avoid"
-      "^(kitty|ssh|sshd|tmux.*|systemd|systemd-logind|[(]sd-pam[)]|sddm|Hyprland|Xorg|waybar|pipewire-pulse|wireplumber|scrd|dbus-daemon|dbus-broker.*|gpg-agent|ssh-agent)$"
+      "^([.]?kitty(-wrapped)?|ssh|sshd(-session|-auth)?|tmux.*|systemd|systemd-logind|[(]sd-pam[)]|sddm|[.]?Hyprland(-wrapp)?|Xorg|[.]?quickshell(-wra)?|pipewire-pulse|wireplumber|scrd|dbus-daemon|dbus-broker.*|gpg-agent|ssh-agent)$"
       "--prefer"
       "^(electron|chrom|java|node|cc1plus|rustc|cargo|gcc)$"
     ];
