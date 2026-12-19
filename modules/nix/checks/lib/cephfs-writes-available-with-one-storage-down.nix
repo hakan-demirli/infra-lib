@@ -11,13 +11,7 @@ in
 pkgs.testers.runNixOSTest {
   name = "cephfs-writes-available-with-one-storage-down";
 
-  nodes = {
-    storage_a = cluster.storageANode;
-    storage_b = cluster.storageBNode;
-    storage_c = cluster.storageCNode;
-    client_1 = cluster.mkClientNode "192.168.1.10";
-    client_2 = cluster.mkClientNode "192.168.1.11";
-  };
+  nodes = cluster.storageNodes // cluster.clientNodes;
 
   testScript = ''
     ${cluster.bootstrapScript}

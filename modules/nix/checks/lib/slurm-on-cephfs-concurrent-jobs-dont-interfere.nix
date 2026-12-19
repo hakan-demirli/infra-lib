@@ -11,19 +11,7 @@ in
 pkgs.testers.runNixOSTest {
   name = "slurm-on-cephfs-concurrent-jobs-dont-interfere";
 
-  nodes = {
-    storage_a = cluster.storageANode;
-    storage_b = cluster.storageBNode;
-    storage_c = cluster.storageCNode;
-    compute_1 = cluster.mkComputeNode {
-      ip = cluster.cfg.compute1Ip;
-      hostName = "compute-1";
-    };
-    compute_2 = cluster.mkComputeNode {
-      ip = cluster.cfg.compute2Ip;
-      hostName = "compute-2";
-    };
-  };
+  inherit (cluster) nodes;
 
   testScript = ''
     ${cluster.bootstrapScript}

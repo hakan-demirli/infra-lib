@@ -384,4 +384,15 @@ in
     bootstrapScript
     mkClientMount
     ;
+
+  storageNodes = {
+    storage_a = storageANode;
+    storage_b = storageBNode;
+    storage_c = storageCNode;
+  };
+
+  clientNodes = {
+    client_1 = mkClientNode "192.168.1.10";
+    client_2 = mkClientNode "192.168.1.11";
+  };
 }

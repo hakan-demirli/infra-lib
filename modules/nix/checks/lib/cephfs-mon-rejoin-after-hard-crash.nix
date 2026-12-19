@@ -11,11 +11,7 @@ in
 pkgs.testers.runNixOSTest {
   name = "cephfs-mon-rejoin-after-hard-crash";
 
-  nodes = {
-    storage_a = cluster.storageANode;
-    storage_b = cluster.storageBNode;
-    storage_c = cluster.storageCNode;
-  };
+  nodes = cluster.storageNodes;
 
   testScript = ''
     ${cluster.bootstrapScript}

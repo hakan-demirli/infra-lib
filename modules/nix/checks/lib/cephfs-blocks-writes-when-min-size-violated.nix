@@ -11,11 +11,8 @@ in
 pkgs.testers.runNixOSTest {
   name = "cephfs-blocks-writes-when-min-size-violated";
 
-  nodes = {
-    storage_a = cluster.storageANode;
-    storage_b = cluster.storageBNode;
-    storage_c = cluster.storageCNode;
-    client_1 = cluster.mkClientNode "192.168.1.10";
+  nodes = cluster.storageNodes // {
+    inherit (cluster.clientNodes) client_1;
   };
 
   testScript = ''

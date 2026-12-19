@@ -159,9 +159,23 @@ let
 
 in
 {
-  inherit (ceph) storageANode storageBNode;
-  inherit storageCNode mkComputeNode bootstrapScript;
+  inherit bootstrapScript;
+
   cfg = ceph.cfg // {
     inherit (cfgSlurm) compute1Ip compute2Ip masterHostname;
+  };
+
+  nodes = {
+    storage_a = ceph.storageANode;
+    storage_b = ceph.storageBNode;
+    storage_c = storageCNode;
+    compute_1 = mkComputeNode {
+      ip = cfgSlurm.compute1Ip;
+      hostName = "compute-1";
+    };
+    compute_2 = mkComputeNode {
+      ip = cfgSlurm.compute2Ip;
+      hostName = "compute-2";
+    };
   };
 }

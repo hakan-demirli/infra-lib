@@ -260,11 +260,25 @@ let
 
 in
 {
-  inherit
-    cfg
-    sharedStateNode
-    mkCtldNode
-    mkComputeNode
-    bootstrapScript
-    ;
+  inherit cfg bootstrapScript;
+
+  nodes = {
+    shared_state = sharedStateNode;
+    ctld_a = mkCtldNode {
+      hostname = "ctld-a";
+      ip = cfg.ctldAIp;
+    };
+    ctld_b = mkCtldNode {
+      hostname = "ctld-b";
+      ip = cfg.ctldBIp;
+    };
+    compute_1 = mkComputeNode {
+      hostname = "compute-1";
+      ip = cfg.compute1Ip;
+    };
+    compute_2 = mkComputeNode {
+      hostname = "compute-2";
+      ip = cfg.compute2Ip;
+    };
+  };
 }
