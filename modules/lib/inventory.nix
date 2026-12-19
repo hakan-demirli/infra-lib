@@ -83,14 +83,9 @@ let
       mismatched = filter (
         e: (e.config ? id) && e.config.id != null && e.config.id != e.basename
       ) entries;
-      byId = foldl' (
-        acc: e:
-        if !(e.config ? id) || e.config.id == null then
-          acc
-        else
-          acc // { ${e.config.id} = (acc.${e.config.id} or [ ]) ++ [ e ]; }
-      ) { } entries;
-      duplicates = filterAttrs (_: es: length es > 1) byId;
+      duplicates = filterAttrs (_: es: length es > 1) (
+        groupBy (e: e.config.id) (filter (e: e.config ? id && e.config.id != null) entries)
+      );
 
       errors = concatLists [
         (map (e: "${kind} file 'inventory/${kind}/${e.relPath}' has no 'id' field") missingId)
@@ -178,52 +173,47 @@ let
 
   hostDeploymentRoles = h: unique (sort lessThan h.deployment_roles);
 
-  hostsByDeploymentRole = foldl' (
-    acc: h:
-    foldl' (acc2: r: acc2 // { ${r} = (acc2.${r} or [ ]) ++ [ h.id ]; }) acc (hostDeploymentRoles h)
-  ) { } (attrValues hosts);
+  hostsByDeploymentRole = zipAttrs (
+    concatMap (h: map (r: { ${r} = h.id; }) (hostDeploymentRoles h)) (attrValues hosts)
+  );
 
   schedulerHostsOf =
     c: c.scheduler.controllers ++ concatLists (mapAttrsToList (_: p: p.nodes) c.scheduler.partitions);
 
-  effectiveClusterHosts = mapAttrs (
-    _cid: c:
+  clusterHostsOf =
+    c:
     unique (
       c.members.hosts
       ++ concatLists (map (r: hostsByDeploymentRole.${r} or [ ]) c.members.deployment_roles)
       ++ schedulerHostsOf c
-    )
-  ) explicitClusters;
+    );
 
-  hostToClaimedCluster = foldl' (
-    acc: cid:
-    foldl' (
-      acc2: hid: if acc2 ? ${hid} then acc2 else acc2 // { ${hid} = cid; }
-    ) acc effectiveClusterHosts.${cid}
-  ) { } (attrNames effectiveClusterHosts);
+  clustersByHost =
+    hostsOfCluster:
+    zipAttrs (
+      concatMap (cid: map (hid: { ${hid} = cid; }) hostsOfCluster.${cid}) (attrNames hostsOfCluster)
+    );
 
-  hostClusterCollisions =
-    let
-      inverse = foldl' (
-        acc: cid:
-        foldl' (
-          acc2: hid: acc2 // { ${hid} = (acc2.${hid} or [ ]) ++ [ cid ]; }
-        ) acc effectiveClusterHosts.${cid}
-      ) { } (attrNames effectiveClusterHosts);
-      bad = filterAttrs (_: cids: length cids > 1) inverse;
-    in
-    mapAttrsToList (hid: cids: "host '${hid}' is claimed by multiple clusters: ${toString cids}") bad;
+  effectiveClusterHosts = mapAttrs (_: clusterHostsOf) explicitClusters;
+
+  hostToClaimedCluster = mapAttrs (_: head) (clustersByHost effectiveClusterHosts);
+
+  hostClusterCollisions = mapAttrsToList (
+    hid: cids: "host '${hid}' is claimed by multiple clusters: ${toString cids}"
+  ) (filterAttrs (_: cids: length cids > 1) (clustersByHost effectiveClusterHosts));
 
   unclaimedHosts = filterAttrs (hid: h: !(hostToClaimedCluster ? ${hid}) && h.tailnet_member) hosts;
 
   hostStateToClusterState =
     hs:
-    if hs == "retired" then
-      "retired"
-    else if hs == "draining" then
-      "draining"
-    else if hs == "planned" then
-      "planned"
+    if
+      elem hs [
+        "retired"
+        "draining"
+        "planned"
+      ]
+    then
+      hs
     else
       "active";
 
@@ -240,9 +230,7 @@ let
         kind = "single-user";
         state = hostStateToClusterState h.state;
         ownership = {
-          class = h.ownership.class;
-          owner = h.ownership.owner;
-          team = if h.ownership.team != null then h.ownership.team else null;
+          inherit (h.ownership) class owner team;
         };
         scheduler = {
           kind = "none";
@@ -274,21 +262,9 @@ let
 
   clusters = explicitClusters // syntheticClusters;
 
-  effectiveAllClusterHosts = mapAttrs (
-    _cid: c:
-    unique (
-      c.members.hosts
-      ++ concatLists (map (r: hostsByDeploymentRole.${r} or [ ]) c.members.deployment_roles)
-      ++ schedulerHostsOf c
-    )
-  ) clusters;
+  effectiveAllClusterHosts = mapAttrs (_: clusterHostsOf) clusters;
 
-  hostToCluster = foldl' (
-    acc: cid:
-    foldl' (
-      acc2: hid: if acc2 ? ${hid} then acc2 else acc2 // { ${hid} = cid; }
-    ) acc effectiveAllClusterHosts.${cid}
-  ) { } (attrNames effectiveAllClusterHosts);
+  hostToCluster = mapAttrs (_: head) (clustersByHost effectiveAllClusterHosts);
 
   expandTeamGrant =
     grant:
@@ -334,8 +310,6 @@ let
     in
     if cid == null then [ ] else usersOnCluster cid;
 
-  hostsByCluster = mapAttrs (cid: _: effectiveAllClusterHosts.${cid}) clusters;
-
   hostCombo =
     h:
     let
@@ -344,15 +318,7 @@ let
     in
     "${arch}:${rs}";
 
-  hostsByCombo = foldl' (
-    acc: h:
-    let
-      k = hostCombo h;
-    in
-    acc // { ${k} = (acc.${k} or [ ]) ++ [ h.id ]; }
-  ) { } (attrValues hosts);
-
-  comboRepresentatives = mapAttrs (_: head) hostsByCombo;
+  hostsByCombo = mapAttrs (_: map (h: h.id)) (groupBy hostCombo (attrValues hosts));
 
   ownershipUserRef =
     h: field:
@@ -944,10 +910,9 @@ let
   clusterUnixTierConflicts =
     c:
     let
-      grants = usersOnCluster c.id;
-      byUser = foldl' (
-        acc: grant: acc // { ${grant.user} = (acc.${grant.user} or [ ]) ++ [ grant.unix_tier ]; }
-      ) { } grants;
+      byUser = mapAttrs (_: map (grant: grant.unix_tier)) (
+        groupBy (grant: grant.user) (usersOnCluster c.id)
+      );
     in
     mapAttrsToList (
       uid: tiers:
@@ -1421,19 +1386,13 @@ let
       projects
       ;
 
-    inherit explicitTeams explicitClusters;
     inherit teams;
     inherit clusters;
 
-    inherit
-      hostToCluster
-      hostsByCluster
-      hostsByCombo
-      comboRepresentatives
-      ;
+    inherit hostToCluster hostsByCombo;
+    hostsByCluster = effectiveAllClusterHosts;
     hostOwnerTeam = mapAttrs (_: hostOwnerTeam) hosts;
     hostDeploymentRoles = mapAttrs (_: hostDeploymentRoles) hosts;
-    hostCombo = mapAttrs (_: hostCombo) hosts;
     usersOnHost = mapAttrs (hid: _: usersOnHost hid) hosts;
     usersOnCluster = mapAttrs (cid: _: usersOnCluster cid) clusters;
     activeDeploymentRoles = attrNames hostsByDeploymentRole;
@@ -1446,20 +1405,12 @@ let
     );
     deployController = if deployControllers == [ ] then null else head deployControllers;
 
-    hostTopologyRoles = mapAttrs (_: h: sort lessThan (unique h.topology_roles)) hosts;
+    hostTopologyRoles = mapAttrs (hid: _: hostTopologyRolesOf hid) hosts;
 
-    loginNodesOfCluster = mapAttrs (
-      _cid: hids: filter (hid: elem "login" (hostTopologyRolesOf hid)) hids
-    ) effectiveAllClusterHosts;
-    computeNodesOfCluster = mapAttrs (
-      _cid: hids: filter (hid: elem "compute" (hostTopologyRolesOf hid)) hids
-    ) effectiveAllClusterHosts;
-    storageNodesOfCluster = mapAttrs (
-      _cid: hids: filter (hid: elem "storage" (hostTopologyRolesOf hid)) hids
-    ) effectiveAllClusterHosts;
-    controllerNodesOfCluster = mapAttrs (
-      _cid: hids: filter (hid: elem "controller" (hostTopologyRolesOf hid)) hids
-    ) effectiveAllClusterHosts;
+    loginNodesOfCluster = nodesOfClusterWithRole "login";
+    computeNodesOfCluster = nodesOfClusterWithRole "compute";
+    storageNodesOfCluster = nodesOfClusterWithRole "storage";
+    controllerNodesOfCluster = nodesOfClusterWithRole "controller";
 
     services = listToAttrs (
       concatMap (
@@ -1474,9 +1425,7 @@ let
               firewall
               ;
             cluster = cid;
-            hosts = filter (hid: elem s.role (hostTopologyRolesOf hid)) (
-              effectiveAllClusterHosts.${cid} or [ ]
-            );
+            hosts = (nodesOfClusterWithRole s.role).${cid};
           };
         }) clusters.${cid}.network.services
       ) (filter (cid: clusters.${cid}.state != "retired") (attrNames clusters))
@@ -1494,24 +1443,16 @@ let
       in
       unique (clusterKeys ++ h.keys.age)
     ) hosts;
-    machineSsh = mapAttrs (
-      hid: h:
-      let
-        cid = hostToCluster.${hid} or null;
-        clusterKeys = if cid == null then [ ] else (clusters.${cid}.keys.ssh or [ ]);
-      in
-      unique (clusterKeys ++ h.keys.ssh)
-    ) hosts;
 
     slurmClusters = filterAttrs (_: c: c.scheduler.kind == "slurm") clusters;
-    hostsBySlurmCluster = mapAttrs (cid: _: effectiveAllClusterHosts.${cid}) (
-      filterAttrs (_: c: c.scheduler.kind == "slurm") clusters
-    );
 
     inherit hostsWithSlurmClient;
   };
 
   hostTopologyRolesOf = hid: sort lessThan (unique hosts.${hid}.topology_roles);
+
+  nodesOfClusterWithRole =
+    role: mapAttrs (_: filter (hid: elem role (hostTopologyRolesOf hid))) effectiveAllClusterHosts;
 in
 if badRefs != [ ] then
   throw "inventory cross-references broken:\n  ${concatStringsSep "\n  " badRefs}"
