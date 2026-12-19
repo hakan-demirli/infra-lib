@@ -15,7 +15,7 @@ let
   makeInitrd =
     args:
     pkgs.callPackage (pkgs.path + "/pkgs/build-support/kernel/make-initrd-ng.nix") (
-      args // { cpio = failFastCpio; }
+      { symlinks = { }; } // args // { cpio = failFastCpio; }
     );
 in
 {
