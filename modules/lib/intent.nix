@@ -8,101 +8,29 @@ let
     users
     hostToCluster
     hostTopologyRoles
-    loginNodesOfCluster
-    computeNodesOfCluster
-    controllerNodesOfCluster
-    storageNodesOfCluster
     usersOnCluster
     hostsWithSlurmClient
+    deployController
     ;
 
   accounts = import ./accounts.nix { inherit lib; };
-  activeClusters = filterAttrs (_: c: c.state != "retired") clusters;
-  isActiveUser = uid: users ? ${uid} && !(users.${uid}.archived or false);
+  slurmPorts = import ./slurm-ports.nix;
+  policy = import ./tailnet-policy.nix { inherit lib inventory; };
+  inherit (policy)
+    tags
+    isActiveUser
+    isRetiredHost
+    isMonitoredHost
+    broadTagOf
+    roleTagOf
+    ;
 
-  stripTag = s: if hasPrefix "tag:" s then substring 4 (stringLength s) s else s;
-
-  baseOfCluster =
-    cid:
-    let
-      c = clusters.${cid};
-      t = c.network.tailscale_tag or null;
-    in
-    if t != null then stripTag t else "cluster-${cid}";
-
-  broadTagOf = cid: "tag:${baseOfCluster cid}";
-  fleetAdminTag = "tag:fleet-admin-client";
-  metricsTag = "tag:metrics";
-  nixCacheTag = "tag:nix-binary-cache";
-  deployControllerTag = "tag:fleet-deploy-controller";
-  peerRelayTag = "tag:peer-relay";
-  inherit (inventory) deployController;
-  fleetServicePorts = {
-    logs = 9428;
-    nixCache = 5101;
-    inbox = 873;
-    deployPlan = 5102;
-    metricsQuery = 8428;
-  };
-  isRetiredHost =
-    h:
-    elem h.state [
-      "retired"
-      "decommissioned"
-    ];
   liveHostIds = attrNames (filterAttrs (_: h: !isRetiredHost h) hosts);
-  adminClientHosts = filter (h: elem "admin-client" (h.topology_roles or [ ]) && !isRetiredHost h) (
-    attrValues hosts
-  );
-  hasAdminClients = adminClientHosts != [ ];
-  exporterPortMap = import ./exporter-ports.nix;
-  isMonitoredHost = h: (h.monitoring.enabled or true) && !isRetiredHost h;
-  monitoredHosts = filter isMonitoredHost (attrValues hosts);
-  buildbarnMonitoring = import ./buildbarn-monitoring.nix { inherit lib; };
-  monitoringPorts = unique (
-    concatMap (
-      h:
-      filter (port: port != null) (
-        map (exporter: exporterPortMap.${exporter} or null) (h.monitoring.exporters or [ ])
-      )
-    ) monitoredHosts
-    ++ buildbarnMonitoring.portsOf (
-      buildbarnMonitoring.targetsOf { inherit clusters hosts hostToCluster; }
-    )
-  );
   userOwnsAdminClient =
     uid:
     any (
       h: (h.ownership.owner or null) == uid || (h.ownership.operator or null) == uid
-    ) adminClientHosts;
-
-  loginTagOf =
-    cid:
-    let
-      base = baseOfCluster cid;
-    in
-    if (loginNodesOfCluster.${cid} or [ ]) != [ ] then "tag:${base}-login" else "tag:${base}";
-
-  computeTagOf =
-    cid:
-    let
-      base = baseOfCluster cid;
-    in
-    if (computeNodesOfCluster.${cid} or [ ]) != [ ] then "tag:${base}-compute" else null;
-
-  controllerTagOf =
-    cid:
-    if (controllerNodesOfCluster.${cid} or [ ]) != [ ] then
-      "tag:${baseOfCluster cid}-controller"
-    else
-      null;
-
-  storageTagOf =
-    cid:
-    let
-      base = baseOfCluster cid;
-    in
-    if (storageNodesOfCluster.${cid} or [ ]) != [ ] then "tag:${base}-storage" else null;
+    ) policy.adminClientHosts;
 
   policyTagsOfHost =
     hid:
@@ -111,35 +39,21 @@ let
       nrs = hostTopologyRoles.${hid} or [ ];
       roleTags =
         if elem "admin-client" nrs then
-          [ fleetAdminTag ]
+          [ tags.fleetAdmin ]
         else if cid == null then
           [ ]
         else
-          let
-            base = baseOfCluster cid;
-            sub =
-              role:
-              (
-                if role == "login" && (loginNodesOfCluster.${cid} or [ ]) != [ ] then
-                  "tag:${base}-login"
-                else if role == "compute" && (computeNodesOfCluster.${cid} or [ ]) != [ ] then
-                  "tag:${base}-compute"
-                else if role == "storage" && (storageNodesOfCluster.${cid} or [ ]) != [ ] then
-                  "tag:${base}-storage"
-                else if role == "controller" && (controllerNodesOfCluster.${cid} or [ ]) != [ ] then
-                  "tag:${base}-controller"
-                else
-                  null
-              );
-          in
-          unique ([ (broadTagOf cid) ] ++ filter (t: t != null) (map sub nrs));
-      clusterHasController = cid != null && (controllerNodesOfCluster.${cid} or [ ]) != [ ];
+          unique (
+            [ (broadTagOf cid) ]
+            ++ filter (tag: tag != null) (map (roleTagOf cid) (filter (role: policy.nodesOfRole ? ${role}) nrs))
+          );
+      clusterHasController = cid != null && roleTagOf cid "controller" != null;
     in
     roleTags
-    ++ optional (isMonitoredHost hosts.${hid}) metricsTag
-    ++ optional clusterHasController nixCacheTag
-    ++ optional (hid == deployController) deployControllerTag
-    ++ optional ((hosts.${hid}.tailnet_peer_relay or null) != null) peerRelayTag;
+    ++ optional (isMonitoredHost hosts.${hid}) tags.metrics
+    ++ optional clusterHasController tags.nixCache
+    ++ optional (hid == deployController) tags.deployController
+    ++ optional ((hosts.${hid}.tailnet_peer_relay or null) != null) tags.peerRelay;
 
   hostPolicyTags = mapAttrs (hid: _: policyTagsOfHost hid) hosts;
 
@@ -158,108 +72,15 @@ let
 
   userGroups = mapAttrs (uid: _: groupsOfUser uid) users;
 
-  mkRule = src: dstTag: dstPort: reason: {
-    inherit src reason;
-    dst = dstTag;
-    port = dstPort;
-  };
-
-  adminRules = map (
-    cid:
-    mkRule [ (if hasAdminClients then fleetAdminTag else "group:admin") ] (broadTagOf cid) "*" "admin"
-  ) (attrNames activeClusters);
-
-  monitoringRules = concatMap (
-    cid:
-    let
-      controllerTag = controllerTagOf cid;
-    in
-    if controllerTag == null then
-      [ ]
-    else
-      map (port: mkRule [ controllerTag ] metricsTag (toString port) "monitoring") monitoringPorts
-  ) (attrNames activeClusters);
-
-  logsRules = concatMap (
-    cid:
-    let
-      controllerTag = controllerTagOf cid;
-    in
-    optional (controllerTag != null) (
-      mkRule [ (broadTagOf cid) ] controllerTag (toString fleetServicePorts.logs) "logs"
-    )
-  ) (attrNames activeClusters);
-
-  nixCacheRules = concatMap (
-    cid:
-    let
-      controllerTag = controllerTagOf cid;
-    in
-    optional (controllerTag != null) (
-      mkRule [ nixCacheTag ] controllerTag (toString fleetServicePorts.nixCache) "nix-cache"
-    )
-  ) (attrNames activeClusters);
-
-  inboxRules = concatMap (
-    cid:
-    let
-      senders = filter (t: t != null) [
-        (controllerTagOf cid)
-        (computeTagOf cid)
-      ];
-    in
-    optional (hasAdminClients && senders != [ ]) (
-      mkRule senders fleetAdminTag (toString fleetServicePorts.inbox) "inbox"
-    )
-  ) (attrNames activeClusters);
-
-  deployRules = optionals (deployController != null) (
-    [
-      (mkRule [ metricsTag ] deployControllerTag (toString fleetServicePorts.deployPlan) "deploy-plan")
-      (mkRule [ nixCacheTag ] deployControllerTag (toString fleetServicePorts.nixCache) "deploy-cache")
-    ]
-    ++ map (
-      hid: mkRule [ deployControllerTag ] (broadTagOf hostToCluster.${hid}) "22" "deploy-push"
-    ) pushHosts
-    ++ concatMap (
-      cid:
-      let
-        controllerTag = controllerTagOf cid;
-      in
-      optional (controllerTag != null) (
-        mkRule [ deployControllerTag ] controllerTag (toString fleetServicePorts.metricsQuery) "deploy-gate"
-      )
-    ) (attrNames activeClusters)
-  );
-
-  slurmPorts = import ./slurm-ports.nix;
-  slurmSubmitHostsOf = cid: filter (hid: (hostToCluster.${hid} or null) == cid) hostsWithSlurmClient;
-  slurmRules = concatMap (
-    cid:
-    let
-      broad = broadTagOf cid;
-      controllerTag = controllerTagOf cid;
-      ct = computeTagOf cid;
-      submitTags = [
-        broad
-      ]
-      ++ optional (any (hid: elem "admin-client" (hostTopologyRoles.${hid} or [ ])) (
-        slurmSubmitHostsOf cid
-      )) fleetAdminTag;
-      daemonTags = filter (t: t != null) [
-        controllerTag
-        ct
-      ];
-    in
-    optionals (controllerTag != null) [
-      (mkRule [ broad ] controllerTag (toString slurmPorts.controller) "slurmctld")
-      (mkRule [ broad ] controllerTag (toString slurmPorts.accounting) "slurmdbd")
-    ]
-    ++ optional (ct != null) (mkRule [ broad ] ct (toString slurmPorts.node) "slurmd")
-    ++ optionals (daemonTags != [ ]) (
-      map (tag: mkRule daemonTags tag slurmPorts.srun "srun") submitTags
-    )
-  ) (attrNames slurmClusters);
+  aclRules = concatMap (
+    rule:
+    map (dst: {
+      inherit (rule) reason;
+      src = rule.src ++ rule.users;
+      dst = dst.tag;
+      inherit (dst) port;
+    }) rule.dst
+  ) policy.rules;
 
   hostOwners =
     hid:
@@ -279,10 +100,6 @@ let
       attrValues (accounts.onHost inventory hid)
     )
     && all (uid: elem uid owners) (hosts.${hid}.ssh_trust.root or [ ]);
-
-  pushHosts = filter (
-    hid: (hosts.${hid}.deploy.delivery or "pull") == "push" && hostToCluster ? ${hid}
-  ) inventory.deployableHosts;
 
   deployDependencies =
     hid:
@@ -311,156 +128,17 @@ let
         trusted = hostTrusted hid;
         cache =
           deployController != null
-          && elem nixCacheTag (policyTagsOfHost hid)
+          && elem tags.nixCache (policyTagsOfHost hid)
           && system == hosts.${deployController}.hardware.arch;
       }
     );
   };
 
-  roleTagOf =
-    cid: role:
-    {
-      controller = controllerTagOf cid;
-      login =
-        if (loginNodesOfCluster.${cid} or [ ]) != [ ] then "tag:${baseOfCluster cid}-login" else null;
-      compute = computeTagOf cid;
-      storage = storageTagOf cid;
-    }
-    .${role};
-
-  serviceRules = mapAttrsToList (
-    name: s:
-    mkRule (map broadTagOf (
-      [ s.cluster ] ++ s.clients
-    )) (roleTagOf s.cluster s.role) (toString s.port) "service:${name}"
-  ) (inventory.services or { });
-
-  meshRules = concatMap (
-    cid:
-    let
-      ct = computeTagOf cid;
-      c = clusters.${cid};
-    in
-    optional (ct != null && c.network.intra_cluster == "mesh") (mkRule [ ct ] ct "*" "compute-mesh")
-  ) (attrNames activeClusters);
-
-  loginToComputeRules = concatMap (
-    cid:
-    let
-      ct = computeTagOf cid;
-      haveLogin = (loginNodesOfCluster.${cid} or [ ]) != [ ];
-    in
-    optional (haveLogin && ct != null) (
-      mkRule [ "tag:${baseOfCluster cid}-login" ] ct "22" "login-to-compute"
-    )
-  ) (attrNames activeClusters);
-
-  computeToStorageRulesIntra = concatMap (
-    cid:
-    let
-      ct = computeTagOf cid;
-      st = storageTagOf cid;
-      ports = clusters.${cid}.network.storage.ports_tcp;
-    in
-    if ct == null || st == null then
-      [ ]
-    else
-      map (p: mkRule [ ct ] st (toString p) "compute-storage-intra") ports
-  ) (attrNames activeClusters);
-
-  computeToStorageRulesInter = concatMap (
-    cid:
-    let
-      ct = computeTagOf cid;
-    in
-    if ct == null then
-      [ ]
-    else
-      concatMap (
-        otherCid:
-        if !(clusters ? ${otherCid}) then
-          [ ]
-        else
-          let
-            other = clusters.${otherCid};
-            st = storageTagOf otherCid;
-            ports = other.network.storage.ports_tcp;
-          in
-          if st == null then [ ] else map (p: mkRule [ ct ] st (toString p) "compute-storage-inter") ports
-      ) clusters.${cid}.network.egress.clusters
-  ) (attrNames activeClusters);
-
-  teamGrantRules = concatMap (
-    cid:
-    map (g: mkRule [ "group:${g.team}" ] (loginTagOf cid) "*" "team-grant") clusters.${cid}.access.teams
-  ) (attrNames activeClusters);
-
-  userGrantRules = concatMap (
-    cid:
-    map (g: mkRule [ g.user ] (loginTagOf cid) "*" "user-grant") (
-      filter (g: isActiveUser g.user) clusters.${cid}.access.users
-    )
-  ) (attrNames activeClusters);
-
-  egressClusterRules = concatMap (
-    cid:
-    let
-      c = clusters.${cid};
-    in
-    concatMap (
-      otherCid:
-      if !(clusters ? ${otherCid}) then
-        [ ]
-      else
-        map (g: mkRule [ "group:${g.team}" ] (loginTagOf otherCid) "*" "egress-cluster") c.access.teams
-    ) c.network.egress.clusters
-  ) (attrNames activeClusters);
-
-  teamSubmitRules = concatMap (
-    cid:
-    let
-      c = clusters.${cid};
-    in
-    concatMap (
-      g:
-      map (otherCid: mkRule [ "group:${g.team}" ] (loginTagOf otherCid) "*" "team-submit") g.can_submit_to
-    ) c.access.teams
-  ) (attrNames activeClusters);
-
-  userSubmitRules = concatMap (
-    cid:
-    let
-      c = clusters.${cid};
-    in
-    concatMap (
-      g: map (otherCid: mkRule [ g.user ] (loginTagOf otherCid) "*" "user-submit") g.can_submit_to
-    ) (filter (g: isActiveUser g.user) c.access.users)
-  ) (attrNames activeClusters);
-
-  aclRules =
-    adminRules
-    ++ monitoringRules
-    ++ logsRules
-    ++ nixCacheRules
-    ++ inboxRules
-    ++ deployRules
-    ++ slurmRules
-    ++ serviceRules
-    ++ meshRules
-    ++ loginToComputeRules
-    ++ computeToStorageRulesIntra
-    ++ computeToStorageRulesInter
-    ++ teamGrantRules
-    ++ userGrantRules
-    ++ egressClusterRules
-    ++ teamSubmitRules
-    ++ userSubmitRules;
-
   canUserReach =
     uid: hid: port:
     let
       uGroups = userGroups.${uid} or [ ];
-      uSelfTags = [ uid ] ++ optional (userOwnsAdminClient uid) fleetAdminTag;
+      uSelfTags = [ uid ] ++ optional (userOwnsAdminClient uid) tags.fleetAdmin;
       hTags = hostPolicyTags.${hid} or [ ];
       srcMatches = rule: any (s: elem s uGroups || elem s uSelfTags) rule.src;
       dstMatches = rule: elem rule.dst hTags && (rule.port == "*" || port == "*" || rule.port == port);
@@ -539,7 +217,7 @@ let
 
   sshGrants = validAccountGrants ++ tierRootGrants ++ validTrustGrants;
 
-  slurmClusters = filterAttrs (_: c: c.scheduler.kind == "slurm") activeClusters;
+  slurmClusters = filterAttrs (_: c: c.scheduler.kind == "slurm") policy.activeClusters;
 
   hostsCanSubmitForUser =
     uid:
@@ -581,10 +259,7 @@ let
       h = hosts.${g.host};
       intent = h.ssh_trust_intent.${g.account} or null;
       requireTailnet =
-        if intent == null then
-          !(elem "admin-client" (h.topology_roles or [ ]))
-        else
-          elem "tailnet" intent.allow_paths;
+        if intent == null then !policy.isAdminClient h else elem "tailnet" intent.allow_paths;
       reachable = canUserReach g.user g.host "22";
     in
     if requireTailnet && !reachable then
@@ -625,7 +300,7 @@ let
     let
       inherit (slurmClusters.${cid}.scheduler) controllers partitions;
       nodes = unique (concatMap (p: p.nodes) (attrValues partitions));
-      submitHosts = slurmSubmitHostsOf cid;
+      submitHosts = policy.slurmSubmitHostsOf cid;
       paths =
         purpose: port: sources: targets:
         concatMap (
@@ -678,7 +353,7 @@ let
     severity = "error";
     message = "host '${hid}' can read the fleet binary caches but grants root to users who do not own it";
     host = hid;
-  }) (filter (hid: elem nixCacheTag (policyTagsOfHost hid) && !hostTrusted hid) (attrNames hosts));
+  }) (filter (hid: elem tags.nixCache (policyTagsOfHost hid) && !hostTrusted hid) (attrNames hosts));
 
   intentViolations =
     violationsSshNoTailnet
