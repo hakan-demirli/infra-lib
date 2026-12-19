@@ -23,14 +23,9 @@ let
     ];
   };
 
-  scrapeableHosts = lib.filterAttrs (
-    _: h:
-    (h.monitoring.enabled or true)
-    && !(elem h.state [
-      "retired"
-      "decommissioned"
-    ])
-  ) (cluster.hosts or { });
+  scrapeableHosts = lib.filterAttrs (_: h: (h.monitoring.enabled or true) && h.state != "retired") (
+    cluster.hosts or { }
+  );
 
   deployedExporters = lib.unique (
     lib.concatMap (h: h.monitoring.exporters or [ ]) (lib.attrValues scrapeableHosts)

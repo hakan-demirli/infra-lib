@@ -21,7 +21,6 @@ let
         && !(lib.elem g.state [
           "planned"
           "retired"
-          "decommissioned"
         ])
       ) (lib.attrValues cluster.hosts);
 

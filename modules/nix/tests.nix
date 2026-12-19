@@ -39,12 +39,10 @@
               hasMkInventory = if inputs.self.lib ? mkInventory then "yes" else "no";
               hasMkCodegen = if inputs.self.lib ? mkCodegen then "yes" else "no";
               hasMkHost = if inputs.self.lib ? mkHost then "yes" else "no";
-              hasLegacyMkRole = if inputs.self.lib ? mkRole then "yes" else "no";
               fleetRootKeyOnly = if kexecRootKeys == [ fleetRootKey ] then "yes" else "no";
             }
             ''
               test "$hasMkHost" = yes
-              test "$hasLegacyMkRole" = no
               test "$fleetRootKeyOnly" = yes
               echo "types=$hasTypes mkInventory=$hasMkInventory mkCodegen=$hasMkCodegen mkHost=$hasMkHost" > $out
             '';

@@ -54,14 +54,6 @@ let
     "generic"
   ];
 
-  nixSystem = enum [
-    "x86_64-linux"
-    "aarch64-linux"
-    "riscv64-linux"
-    "x86_64-darwin"
-    "aarch64-darwin"
-  ];
-
   hardwareArch = enum [
     "x86_64-linux"
     "aarch64-linux"
@@ -2122,31 +2114,5 @@ in
   projectModule = project;
   routedHostModule = routedHost;
 
-  siteType = submodule site;
-  rackType = submodule rack;
-  networkType = submodule network;
-  deploymentRoleType = submodule deploymentRole;
-  userType = submodule user;
-  teamType = submodule team;
-  unixAccessTierType = submodule unixAccessTier;
   hostType = submodule host;
-  clusterType = submodule cluster;
-  switchType = submodule switch;
-  topologyType = submodule topology;
-  linkType = submodule link;
-  projectType = submodule project;
-  routedHostType = submodule routedHost;
-
-  macType = mac;
-  ipv4Type = ip4;
-  ipv6Type = ip6;
-  slugType = slug;
-  hostIdType = hostId;
-  memberRoleType = memberRole;
-  userCohortType = userCohort;
-  adminScopeType = adminScope;
-  topologyRoleType = topologyRole;
-  tailnetTagType = tailnetTag;
-  nixSystemType = nixSystem;
-  osFamilyType = osFamily;
 }
