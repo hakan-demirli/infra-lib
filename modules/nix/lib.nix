@@ -88,33 +88,10 @@ let
         ];
       };
       bundle = evaluated.config.system.build.kexec_bundle;
-      installerSquashfs = evaluated.config.system.build.squashfsStore;
-      squashfsManifest = evaluated.config.system.build.installerSquashfsManifest;
       assemblyService = evaluated.config.boot.initrd.systemd.services.assemble-installer-squashfs;
-    in
-    bundle
-    // {
-      inherit
-        diskoScript
-        expectedDisk
-        hostId
-        targetSystem
-        ;
-      inherit installerSquashfs squashfsManifest;
-      initrdMode = "staged-squashfs";
-      assemblyRequiredBy = assemblyService.requiredBy;
-      assemblyRemainAfterExit = assemblyService.serviceConfig.RemainAfterExit;
-      assemblyScript = assemblyService.script;
-      installScript = evaluated.config.systemd.services.disko-installer.script;
-      kernelMarker = "infra.install=${hostId}";
-      passthru = (bundle.passthru or { }) // {
-        inherit
-          diskoScript
-          expectedDisk
-          hostId
-          targetSystem
-          ;
-        inherit installerSquashfs squashfsManifest;
+      facts = installer // {
+        installerSquashfs = evaluated.config.system.build.squashfsStore;
+        squashfsManifest = evaluated.config.system.build.installerSquashfsManifest;
         initrdMode = "staged-squashfs";
         assemblyRequiredBy = assemblyService.requiredBy;
         assemblyRemainAfterExit = assemblyService.serviceConfig.RemainAfterExit;
@@ -122,7 +99,8 @@ let
         installScript = evaluated.config.systemd.services.disko-installer.script;
         kernelMarker = "infra.install=${hostId}";
       };
-    };
+    in
+    bundle // facts // { passthru = (bundle.passthru or { }) // facts; };
 
   mkHostFacts =
     inventory:
