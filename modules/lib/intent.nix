@@ -126,10 +126,7 @@ let
         inherit system;
         after = deployDependencies hid;
         trusted = hostTrusted hid;
-        cache =
-          deployController != null
-          && elem tags.nixCache (policyTagsOfHost hid)
-          && system == hosts.${deployController}.hardware.arch;
+        cache = deployController != null && elem tags.nixCache (policyTagsOfHost hid);
       }
     );
   };
