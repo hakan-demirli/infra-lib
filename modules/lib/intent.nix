@@ -53,7 +53,10 @@ let
     ++ optional (isMonitoredHost hosts.${hid}) tags.metrics
     ++ optional clusterHasController tags.nixCache
     ++ optional (hid == deployController) tags.deployController
-    ++ optional ((hosts.${hid}.tailnet_peer_relay or null) != null) tags.peerRelay;
+    ++ optional ((hosts.${hid}.tailnet_peer_relay or null) != null) tags.peerRelay
+    ++ optional (cid != null && policy.isRemoteDesktopHost hosts.${hid}) (
+      policy.remoteDesktopTagOf cid
+    );
 
   hostPolicyTags = mapAttrs (hid: _: policyTagsOfHost hid) hosts;
 

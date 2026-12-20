@@ -39,6 +39,13 @@ let
   isRetiredHost = h: h.state == "retired";
   isAdminClient = h: lib.elem "admin-client" (h.topology_roles or [ ]);
   isMonitoredHost = h: (h.monitoring.enabled or true) && !isRetiredHost h;
+  isRemoteDesktopHost =
+    h:
+    !isRetiredHost h
+    && lib.elem (h.labels.sunshine or "false") [
+      "true"
+      "headless"
+    ];
 
   baseOf =
     cid:
@@ -55,6 +62,28 @@ let
       nodes = nodesOfRole.${role};
     in
     if (nodes.${cid} or [ ]) != [ ] then "tag:${baseOf cid}-${role}" else null;
+
+  # SSH starts the headless session; the others are the Sunshine ports.
+  remoteDesktopPorts = [
+    22
+    47984
+    47989
+    47998
+    47999
+    48000
+    48010
+  ];
+
+  remoteDesktopTagOf =
+    cid:
+    if
+      lib.any (hid: (hostToCluster.${hid} or null) == cid && isRemoteDesktopHost hosts.${hid}) (
+        lib.attrNames hosts
+      )
+    then
+      "tag:${baseOf cid}-remote-desktop"
+    else
+      null;
 
   loginTagOf =
     cid:
@@ -196,6 +225,16 @@ let
     ]
   ) (inventory.services or { });
 
+  remoteDesktopRules = perCluster (
+    cid:
+    let
+      tag = remoteDesktopTagOf cid;
+    in
+    lib.optional (tag != null) (
+      rule "remote-desktop" [ (broadTagOf cid) ] (map (to tag) remoteDesktopPorts)
+    )
+  );
+
   meshRules = perCluster (
     cid:
     let
@@ -285,6 +324,7 @@ let
     ++ deployRules
     ++ slurmRules
     ++ serviceRules
+    ++ remoteDesktopRules
     ++ meshRules
     ++ loginToComputeRules
     ++ computeToStorageRules
@@ -303,8 +343,10 @@ in
     isRetiredHost
     isAdminClient
     isMonitoredHost
+    isRemoteDesktopHost
     broadTagOf
     roleTagOf
+    remoteDesktopTagOf
     adminClientHosts
     hasAdminClients
     adminSources

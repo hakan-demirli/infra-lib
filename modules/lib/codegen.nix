@@ -213,6 +213,9 @@ in
         cid:
         filter (tag: tag != null) (map (tailnetPolicy.roleTagOf cid) (attrNames tailnetPolicy.nodesOfRole));
 
+      remoteDesktopTagsOf =
+        cid: optional (tailnetPolicy.remoteDesktopTagOf cid != null) (tailnetPolicy.remoteDesktopTagOf cid);
+
       inherit (inventory) deployController;
       hasExitNodes = (inventory.tailnetExitNodes or [ ]) != [ ];
       peerRelays = inventory.tailnetPeerRelays or [ ];
@@ -238,7 +241,7 @@ in
             map (tag: {
               name = tag;
               value = owners;
-            }) ([ (broadTagOf cid) ] ++ roleTagsOf cid)
+            }) ([ (broadTagOf cid) ] ++ roleTagsOf cid ++ remoteDesktopTagsOf cid)
           ) (attrNames activeClusters)
         )
         // {
