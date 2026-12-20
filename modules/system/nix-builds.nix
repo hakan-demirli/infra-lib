@@ -1,0 +1,70 @@
+{
+  config,
+  lib,
+  host ? null,
+  ...
+}:
+let
+  cfg = config.system.nixBuilds;
+  hardware = import ../lib/hardware.nix;
+  spec = if host == null then null else host.nix_builds or null;
+in
+{
+  options.system.nixBuilds = {
+    enable = lib.mkOption {
+      type = lib.types.bool;
+      default = spec != null;
+      description = "Run the Nix daemon and its builds in builds.slice with a memory limit.";
+    };
+    jobs = lib.mkOption (
+      {
+        type = lib.types.ints.positive;
+        description = "Builds that one client runs at the same time.";
+      }
+      // lib.optionalAttrs (spec != null) { default = spec.jobs; }
+    );
+    cores = lib.mkOption (
+      {
+        type = lib.types.ints.positive;
+        description = "CPUs that one build uses. The default shares the logical CPUs between the jobs.";
+      }
+      // lib.optionalAttrs (host != null && host ? hardware) {
+        default = lib.max 1 (hardware.logicalCpus host.hardware / cfg.jobs);
+      }
+    );
+    memoryMib = lib.mkOption (
+      {
+        type = lib.types.ints.positive;
+        description = ''
+          Memory that all builds cannot exceed together. The builds can
+          also use this amount of swap. The kernel kills a build over the
+          limit; the daemon and the other builds continue.
+        '';
+      }
+      // lib.optionalAttrs (spec != null) { default = spec.memory_mib; }
+    );
+  };
+
+  imports = [ ./builds-slice.nix ];
+
+  config = lib.mkIf cfg.enable {
+    system.buildsSlice.enable = true;
+
+    nix = {
+      # A build with the idle policy gets no CPU on a busy host and CI then
+      # kills it as silent; the weight of builds.slice always leaves it a share.
+      daemonCPUSchedPolicy = "other";
+      settings = {
+        max-jobs = cfg.jobs;
+        inherit (cfg) cores;
+      };
+    };
+
+    systemd.services.nix-daemon.serviceConfig = {
+      Slice = "builds.slice";
+      MemoryMax = "${toString cfg.memoryMib}M";
+      MemorySwapMax = "${toString cfg.memoryMib}M";
+      OOMPolicy = "continue";
+    };
+  };
+}

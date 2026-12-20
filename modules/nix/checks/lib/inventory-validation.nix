@@ -1023,6 +1023,45 @@ let
       files = slurmNodeFiles "system_reserved.memory_mib = 16384;";
     };
 
+    slurm-node-rejects-builds-that-take-the-memory-of-the-jobs = {
+      desc = "system_reserved and nix_builds leave memory to Slurm jobs";
+      expectFail = true;
+      files = slurmNodeFiles ''
+        system_reserved.memory_mib = 8192;
+        nix_builds = {
+          jobs = 2;
+          memory_mib = 8192;
+        };
+      '';
+    };
+
+    slurm-node-accepts-a-memory-limit-of-the-nix-builds = {
+      desc = "a Slurm node limits the memory of its Nix builds";
+      expectFail = false;
+      files = slurmNodeFiles ''
+        system_reserved.memory_mib = 2048;
+        nix_builds = {
+          jobs = 2;
+          memory_mib = 4096;
+        };
+      '';
+    };
+
+    nix-builds-rejects-a-limit-of-all-memory = {
+      desc = "nix_builds.memory_mib is below hardware.ram_mib";
+      expectFail = true;
+      files = {
+        "users/inventory-user.nix" = validUser "inventory-user";
+        "deployment-roles/compute-role.nix" = validDeploymentRole "compute-role";
+        "hosts/lab/h-builder.nix" = validHost "h-builder" ''
+          nix_builds = {
+            jobs = 2;
+            memory_mib = 16384;
+          };
+        '';
+      };
+    };
+
     slurm-node-accepts-a-hybrid-cpu = {
       desc = "a Slurm node declares the efficiency cores of a hybrid CPU";
       expectFail = false;

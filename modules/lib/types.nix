@@ -681,7 +681,27 @@ let
         description = ''
           Memory that Slurm does not give to jobs. It covers the part of
           hardware.ram_mib that the firmware and the kernel keep, and the
-          memory of everything that runs outside Slurm.
+          memory of everything that runs outside Slurm, except the Nix
+          builds, which nix_builds.memory_mib covers.
+        '';
+      };
+    };
+  };
+
+  hostNixBuilds = submodule {
+    options = {
+      jobs = mkOption {
+        type = ints.positive;
+        description = ''
+          Nix builds that one client runs at the same time on this host.
+          The builds share the logical CPUs.
+        '';
+      };
+      memory_mib = mkOption {
+        type = ints.positive;
+        description = ''
+          Memory that all Nix builds on this host cannot exceed together.
+          Slurm does not give this memory to jobs.
         '';
       };
     };
@@ -1073,6 +1093,11 @@ let
         type = nullOr hostSystemReserved;
         default = null;
         description = "Resources of a Slurm node that Slurm does not give to jobs.";
+      };
+      nix_builds = mkOption {
+        type = nullOr hostNixBuilds;
+        default = null;
+        description = "Limits of the Nix builds on the host. Null leaves the Nix daemon without limits.";
       };
       remote_execution_worker = mkOption {
         type = nullOr hostRemoteExecutionWorker;

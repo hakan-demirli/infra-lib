@@ -39,7 +39,10 @@ let
       sockets = node.hardware.cpu_sockets;
       coresPerSocket = node.hardware.cpu_cores_per_socket;
       threadsPerCore = node.hardware.cpu_threads_per_core;
-      realMemoryMib = node.hardware.ram_mib - node.system_reserved.memory_mib;
+      realMemoryMib =
+        node.hardware.ram_mib
+        - node.system_reserved.memory_mib
+        - (if node.nix_builds == null then 0 else node.nix_builds.memory_mib);
       features = node.slurm_features;
       gres = node.slurm_gres;
       weight = node.slurm_weight;

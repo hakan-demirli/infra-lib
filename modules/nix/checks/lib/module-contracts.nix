@@ -320,6 +320,8 @@ let
       };
     };
   };
+  nixBuilds = evalModuleOn slurmInventory.hosts.hybrid "/modules/system/nix-builds.nix" { };
+  nixBuildsUnset = evalModule "/modules/system/nix-builds.nix" { };
   reverseSsh =
     tailnetOnly:
     evalModule "/modules/services/reverse-ssh-server.nix" {
@@ -379,6 +381,10 @@ let
         slurm_gres = [ ];
         slurm_weight = 100;
         system_reserved.memory_mib = 8192;
+        nix_builds = {
+          jobs = 4;
+          memory_mib = 16384;
+        };
       };
     };
     hostToCluster = {
@@ -744,10 +750,27 @@ let
       root.hashTableSizeMB == 2048 && lib.elemAt root.extraOptions 1 == "64";
     bees-keeps-a-minimum-hash-table = beesSmall.services.beesd.filesystems.root.hashTableSizeMB == 128;
     bees-rejects-non-btrfs-root = hasFailure "must be btrfs" beesExt4;
-    slurm-gives-jobs-the-performance-cores-and-the-unreserved-memory =
+    slurm-gives-jobs-the-performance-cores-and-the-memory-outside-the-reserve-and-the-builds =
       slurm.nodeName == [
-        "hybrid Sockets=1 CoresPerSocket=8 ThreadsPerCore=2 RealMemory=57344 Weight=100 State=UNKNOWN"
+        "hybrid Sockets=1 CoresPerSocket=8 ThreadsPerCore=2 RealMemory=40960 Weight=100 State=UNKNOWN"
       ];
+    nix-builds-run-in-the-builds-slice-with-a-memory-limit =
+      let
+        daemon = nixBuilds.systemd.services.nix-daemon.serviceConfig;
+      in
+      daemon.Slice == "builds.slice"
+      && daemon.MemoryMax == "16384M"
+      && daemon.MemorySwapMax == "16384M"
+      && daemon.OOMPolicy == "continue"
+      && !(daemon ? CPUQuota)
+      && nixBuilds.systemd.slices.builds.sliceConfig.CPUWeight == 20
+      && nixBuilds.nix.daemonCPUSchedPolicy == "other";
+    nix-builds-share-the-logical-cpus-between-the-jobs =
+      nixBuilds.nix.settings.max-jobs == 4 && nixBuilds.nix.settings.cores == 5;
+    nix-builds-leave-a-host-without-limits-alone =
+      !nixBuildsUnset.system.nixBuilds.enable
+      && !(nixBuildsUnset.systemd.services.nix-daemon.serviceConfig ? MemoryMax)
+      && !(nixBuildsUnset.systemd.slices ? builds);
   };
 
   failures = lib.attrNames (lib.filterAttrs (_: passed: !passed) checks);

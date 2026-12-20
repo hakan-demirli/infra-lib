@@ -38,6 +38,7 @@ _: {
     system-fpga = ../system/fpga;
     system-origin-loader = ../system/origin-loader;
     system-builds-slice = ../system/builds-slice.nix;
+    system-nix-builds = ../system/nix-builds.nix;
 
     ops-kexec = ../ops/kexec.nix;
   };

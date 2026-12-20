@@ -539,6 +539,7 @@ let
     let
       isNode = elem h.id slurmPartitionHosts;
       reserved = h.system_reserved;
+      buildsMemoryMib = if h.nix_builds == null then 0 else h.nix_builds.memory_mib;
     in
     concatLists [
       (optional (
@@ -548,8 +549,12 @@ let
       (optional (
         isNode && reserved == null
       ) "host '${h.id}' is a Slurm node and must declare system_reserved")
-      (optional (isNode && reserved != null && reserved.memory_mib >= h.hardware.ram_mib)
-        "host '${h.id}' system_reserved.memory_mib=${toString reserved.memory_mib} leaves no part of hardware.ram_mib=${toString h.hardware.ram_mib} to Slurm jobs"
+      (optional
+        (isNode && reserved != null && reserved.memory_mib + buildsMemoryMib >= h.hardware.ram_mib)
+        "host '${h.id}' system_reserved.memory_mib=${toString reserved.memory_mib} and nix_builds.memory_mib=${toString buildsMemoryMib} leave no part of hardware.ram_mib=${toString h.hardware.ram_mib} to Slurm jobs"
+      )
+      (optional (buildsMemoryMib >= h.hardware.ram_mib)
+        "host '${h.id}' nix_builds.memory_mib=${toString buildsMemoryMib} is not below hardware.ram_mib=${toString h.hardware.ram_mib}"
       )
     ];
 
