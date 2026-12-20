@@ -12,6 +12,7 @@ let
   effectiveMode = if cfgMode != null then cfgMode else sunshineLabel;
   enableAny = effectiveMode == "true" || effectiveMode == "headless";
   headless = effectiveMode == "headless";
+  fakeMonitor = cfg.connector != null;
 
   owner = if host == null then null else (host.ownership.owner or null);
   ownerUser = if owner == null || cluster == null then null else (cluster.users.${owner} or null);
@@ -36,11 +37,18 @@ let
     moonlight-qt
   ];
 
-  sunshineKmsConfFile = pkgs.writeText "sunshine.conf" ''
-    capture = kms
-    adapter_name = ${cfg.drmDevice}
-    min_log_level = info
-  '';
+  sunshineConfFile =
+    if fakeMonitor then
+      pkgs.writeText "sunshine.conf" ''
+        capture = kms
+        adapter_name = ${cfg.drmDevice}
+        min_log_level = info
+      ''
+    else
+      pkgs.writeText "sunshine.conf" ''
+        capture = wlr
+        min_log_level = info
+      '';
 in
 {
   options.services.remotedesktop = {
@@ -59,19 +67,23 @@ in
     connector = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
-      description = "DRM connector for the fake EDID monitor.";
+      description = ''
+        DRM connector for the fake EDID monitor. Null makes the compositor of
+        the headless session create a virtual output, which Sunshine captures
+        through wlr-screencopy.
+      '';
     };
 
     resolution = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
-      description = "Fake EDID monitor resolution.";
+      description = "Mode of the headless monitor, for example `1920x1080@60`.";
     };
 
     drmDevice = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
-      description = "DRM device for the headless session (WLR_DRM_DEVICES).";
+      description = "DRM device that Sunshine captures the fake EDID monitor from.";
     };
 
     edidBase64 = lib.mkOption {
@@ -100,20 +112,20 @@ in
     {
       assertions = [
         {
-          assertion = headless == (cfg.connector != null);
-          message = "services.remotedesktop.connector must be set exactly when mode is headless.";
-        }
-        {
           assertion = headless == (cfg.resolution != null);
           message = "services.remotedesktop.resolution must be set exactly when mode is headless.";
         }
         {
-          assertion = headless == (cfg.drmDevice != null);
-          message = "services.remotedesktop.drmDevice must be set exactly when mode is headless.";
+          assertion = headless || !fakeMonitor;
+          message = "services.remotedesktop.connector is only used in headless mode.";
         }
         {
-          assertion = headless == (cfg.edidBase64 != null);
-          message = "services.remotedesktop.edidBase64 must be set exactly when mode is headless.";
+          assertion = fakeMonitor == (cfg.drmDevice != null);
+          message = "services.remotedesktop.drmDevice must be set exactly when connector is set.";
+        }
+        {
+          assertion = fakeMonitor == (cfg.edidBase64 != null);
+          message = "services.remotedesktop.edidBase64 must be set exactly when connector is set.";
         }
         {
           assertion = headless || cfg.sessionExecStart == null;
@@ -151,20 +163,22 @@ in
             remotedesktopHostPkgs ++ lib.optionals (!headless) remotedesktopClientPkgs;
         }
 
-        (lib.mkIf headless {
+        (lib.mkIf (headless && fakeMonitor) {
           hardware.firmware = [ edidFirmware ];
           boot.kernelParams = [
             "drm.edid_firmware=${cfg.connector}:edid/remotedesktop.bin"
             "video=${cfg.connector}:${cfg.resolution}e"
           ];
+        })
 
+        (lib.mkIf headless {
           systemd = {
             defaultUnit = lib.mkForce "multi-user.target";
             services = {
               seatd.serviceConfig.Type = lib.mkForce "exec";
 
               sunshine-write-conf = {
-                description = "Provision default sunshine.conf for KMS capture";
+                description = "Provision the default sunshine.conf of the headless session";
                 wantedBy = [ "multi-user.target" ];
                 before = [ "sunshine.service" ];
                 serviceConfig = {
@@ -177,7 +191,7 @@ in
                   confdir="$HOME/.config/sunshine"
                   mkdir -p "$confdir"
                   if [ ! -s "$confdir/sunshine.conf" ]; then
-                    install -m 0644 ${sunshineKmsConfFile} "$confdir/sunshine.conf"
+                    install -m 0644 ${sunshineConfFile} "$confdir/sunshine.conf"
                   fi
                 '';
               };

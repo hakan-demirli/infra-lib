@@ -712,7 +712,7 @@ let
         services.cluster-ceph-exporter.mgrInstance = "mgr-0";
       }
     );
-    remotedesktop-disabled-payload = hasFailure "must be set exactly when mode is headless" (
+    remotedesktop-disabled-payload = hasFailure "is only used in headless mode" (
       evalModule "/modules/services/desktop/remotedesktop.nix" {
         services.remotedesktop.connector = "HDMI-A-1";
       }
