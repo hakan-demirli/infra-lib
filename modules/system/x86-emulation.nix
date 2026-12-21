@@ -14,6 +14,16 @@ let
     matchCredentials = true;
     fixBinary = true;
   };
+
+  # FEX finds the x86 loader and libraries of a program from outside Nix in
+  # this root file system. FEX's Fedora image has a Mesa with the freedreno and
+  # turnip drivers.
+  rootfs = "/run/fex-emu/rootfs";
+  fedora = pkgs.fetchurl {
+    name = "fex-rootfs-fedora-44.ero";
+    url = "https://rootfs.fex-emu.gg/Fedora_44/2026-08-11/Fedora_44.ero";
+    hash = "sha256-2yUDxP8kouDTmrFp0FoTqRICsm0uhzI0AMxRtGpuHFg=";
+  };
 in
 {
   boot.binfmt.registrations = {
@@ -21,5 +31,20 @@ in
     FEX-i386 = fex "i386-linux";
   };
 
-  environment.systemPackages = [ pkgs.fex ];
+  fileSystems.${rootfs} = {
+    device = "${fedora}";
+    fsType = "erofs";
+    options = [
+      "loop"
+      "ro"
+      "nosuid"
+      "nodev"
+      "nofail"
+    ];
+  };
+
+  environment = {
+    systemPackages = [ pkgs.fex ];
+    sessionVariables.FEX_ROOTFS = rootfs;
+  };
 }
