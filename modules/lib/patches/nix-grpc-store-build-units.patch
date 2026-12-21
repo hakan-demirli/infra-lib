@@ -1,0 +1,360 @@
+diff --git a/src/daemon/backend.cc b/src/daemon/backend.cc
+index cdc9273..68800bc 100644
+--- a/src/daemon/backend.cc
++++ b/src/daemon/backend.cc
+@@ -2,12 +2,15 @@
+ 
+ #include "backend.hh"
+ 
++#include <atomic>
+ #include <chrono>
+ #include <cstdint>
+ #include <exception>
+ #include <filesystem>
++#include <format>
+ #include <map>
+ #include <memory>
++#include <optional>
+ #include <stop_token>
+ #include <string>
+ #include <thread>
+@@ -15,6 +18,9 @@
+ #include <vector>
+ 
+ #include <sys/socket.h>
++#include <unistd.h>
++
++#include <nlohmann/json.hpp>
+ 
+ 
+ #include <nix/store/build-result.hh>
+@@ -29,6 +35,7 @@
+ #include <nix/store/worker-protocol-impl.hh> // IWYU pragma: keep
+ #include <nix/util/error.hh>
+ #include <nix/util/file-descriptor.hh>
++#include <nix/util/file-system.hh>
+ #include <nix/util/serialise.hh>
+ #include <nix/util/unix-domain-socket.hh>
+ 
+@@ -74,20 +81,65 @@ void Backend::cancelWith(Cancelled cancelled)
+     });
+ }
+ 
+-auto Backends::connect(nix::Store & store) const -> std::unique_ptr<Backend>
++namespace {
++// Unique among the builds of this process and of the ones before it.
++auto newUnit() -> std::string
++{
++    static const auto started = std::chrono::system_clock::now().time_since_epoch() / std::chrono::seconds(1);
++    static std::atomic<uint64_t> count{0};
++    return std::format("{}-{}-{}", started, ::getpid(), count++);
++}
++
++auto opened(const std::string & socketPath, const std::string & unit, nix::Store & store) -> std::unique_ptr<Backend>
+ {
+     auto backend = std::make_unique<Backend>();
+     backend->sock = nix::connect(std::filesystem::path{socketPath});
++    if (!unit.empty()) {
++        // The unit reads its name up to the line end, then starts nix-daemon on the socket.
++        nix::writeFull(backend->sock.get(), unit + "\n");
++    }
+     backend->conn.to = nix::FdSink(backend->sock.get());
+     backend->conn.from = nix::FdSource(backend->sock.get());
+     backend->conn.protoVersion = nixcompat::handshakeCompat(backend->conn, nixcompat::buildProtocolVersion());
+     backend->info = backend->conn.postHandshake(store);
+     return backend;
+ }
++} // namespace
+ 
+-auto Backends::forBuild(Cancelled cancelled, nix::Store & localStore) const -> std::unique_ptr<Backend>
++auto Backends::connect(nix::Store & store) const -> std::unique_ptr<Backend>
+ {
+-    auto backend = connect(localStore);
++    return opened(socketPath, "", store);
++}
++
++auto Backends::usageOf(const std::string & unit) const -> std::optional<BuildUsage>
++{
++    // The unit writes it after its nix-daemon is gone, which is after our connection ended.
++    constexpr std::chrono::milliseconds step{10};
++    constexpr std::chrono::seconds patience{10};
++    auto const file = std::filesystem::path{buildResults} / unit;
++    auto const deadline = std::chrono::steady_clock::now() + patience;
++    while (!std::filesystem::exists(file)) {
++        if (std::chrono::steady_clock::now() > deadline) {
++            return std::nullopt;
++        }
++        std::this_thread::sleep_for(step);
++    }
++    auto const said = nlohmann::json::parse(nix::readFile(file), nullptr, /*allow_exceptions=*/false);
++    if (!said.is_object()) {
++        return std::nullopt;
++    }
++    constexpr double microseconds = 1e6;
++    return BuildUsage{
++        .result = said.value("result", ""),
++        .memoryPeak = said.value("memory_peak", uint64_t{0}),
++        .cpuSeconds = static_cast<double>(said.value("cpu_usec", uint64_t{0})) / microseconds,
++    };
++}
++
++auto Backends::forBuild(Cancelled cancelled, nix::Store & localStore, const std::string & unit) const
++    -> std::unique_ptr<Backend>
++{
++    auto backend = unit.empty() ? connect(localStore) : opened(buildSocket, unit, localStore);
+     backend->cancelWith(std::move(cancelled));
+     if (nixcompat::protocolWire(backend->conn.protoVersion) != nixcompat::kBuildProtocolWire) {
+         throw nix::Error("backend daemon is too old");
+@@ -124,13 +176,28 @@ auto Backends::storedBuild(
+     nix::BuildMode mode,
+     Limits limits,
+     unsigned cores,
+-    const BuildEventSink & sendLogLine) const -> nix::BuildResult
++    const BuildEventSink & sendLogLine,
++    std::optional<BuildUsage> & usage) const -> nix::BuildResult
+ {
+-    auto backend = forBuild(std::move(cancelled), localStore);
+-    buildLocally(backend->conn, limits, cores);
+-    std::vector<nix::DerivedPath> const targets{nix::DerivedPath::Built{
+-        .drvPath = nix::makeConstantStorePathRef(drvPath), .outputs = nix::OutputsSpec::All{}}};
+-    auto results = buildPathsVia(*backend, localStore, targets, mode, sendLogLine);
++    auto const unit = buildSocket.empty() ? std::string() : newUnit();
++    std::vector<nix::KeyedBuildResult> results;
++    try {
++        auto backend = forBuild(std::move(cancelled), localStore, unit);
++        buildLocally(backend->conn, limits, cores);
++        std::vector<nix::DerivedPath> const targets{nix::DerivedPath::Built{
++            .drvPath = nix::makeConstantStorePathRef(drvPath), .outputs = nix::OutputsSpec::All{}}};
++        results = buildPathsVia(*backend, localStore, targets, mode, sendLogLine);
++    } catch (nix::Error &) {
++        // The kernel ends a unit over its memory limit, and its nix-daemon with it.
++        if (!unit.empty() && (usage = usageOf(unit)) && usage->outOfMemory()) {
++            return nixcompat::failed(
++                nixcompat::FailureStatus::MiscFailure, "the build took more memory than its unit allows");
++        }
++        throw;
++    }
++    if (!unit.empty()) {
++        usage = usageOf(unit);
++    }
+     if (results.size() != 1) {
+         throw nix::Error("nix-daemon returned %d results for one derivation", results.size());
+     }
+diff --git a/src/daemon/backend.hh b/src/daemon/backend.hh
+index f893e7e..3076099 100644
+--- a/src/daemon/backend.hh
++++ b/src/daemon/backend.hh
+@@ -3,7 +3,9 @@
+ // stderr stream relayed to the gRPC client.
+ 
+ #include <csignal>
++#include <cstdint>
+ #include <memory>
++#include <optional>
+ #include <string>
+ #include <thread>
+ #include <utility>
+@@ -50,13 +52,34 @@ struct Backend
+     void cancelWith(Cancelled cancelled);
+ };
+ 
++// What the unit of a build says about the build when it is over.
++struct BuildUsage
++{
++    // As systemd names it: success, oom-kill, exit-code, ...
++    std::string result;
++    uint64_t memoryPeak = 0; // bytes
++    double cpuSeconds = 0;
++
++    [[nodiscard]] auto outOfMemory() const -> bool
++    {
++        return result == "oom-kill";
++    }
++};
++
+ struct Backends
+ {
+     std::string socketPath;
++    // See Options: a nix-daemon of its own for each build, and what it took.
++    std::string buildSocket;
++    std::string buildResults;
+ 
+     [[nodiscard]] auto connect(nix::Store & store) const -> std::unique_ptr<Backend>;
+-    // Build-capable connection: cancellable, protocol checked.
+-    [[nodiscard]] auto forBuild(Cancelled cancelled, nix::Store & localStore) const -> std::unique_ptr<Backend>;
++    // Build-capable connection: cancellable, protocol checked. With `unit`,
++    // to a nix-daemon that systemd starts for it under that name.
++    [[nodiscard]] auto forBuild(Cancelled cancelled, nix::Store & localStore, const std::string & unit) const
++        -> std::unique_ptr<Backend>;
++    // Empty when the unit left nothing in time.
++    [[nodiscard]] auto usageOf(const std::string & unit) const -> std::optional<BuildUsage>;
+ 
+     // By path, not inline: nix-daemon recomputes output paths from the stored
+     // closure, so a forged drv cannot claim foreign paths. No build hook.
+@@ -73,7 +96,8 @@ struct Backends
+         nix::BuildMode mode,
+         Limits limits,
+         unsigned cores,
+-        const BuildEventSink & sendLogLine) const -> nix::BuildResult;
++        const BuildEventSink & sendLogLine,
++        std::optional<BuildUsage> & usage) const -> nix::BuildResult;
+ };
+ 
+ template<typename Chunk>
+diff --git a/src/daemon/main.cc b/src/daemon/main.cc
+index b7b630c..d0ae6c4 100644
+--- a/src/daemon/main.cc
++++ b/src/daemon/main.cc
+@@ -26,6 +26,7 @@
+ #include <map>
+ #include <memory>
+ #include <mutex>
++#include <format>
+ #include <optional>
+ #include <ranges>
+ #include <span>
+@@ -324,9 +325,9 @@ public:
+     }
+ 
+     NixRemoteService(
+-        std::string socketPath,
+         std::string storeUri,
+         std::string workerName,
++        nixgrpc::Backends backends,
+         unsigned maxCores,
+         nixgrpc::Metrics & metrics,
+         nixgrpc::IdleTracker & idle,
+@@ -338,7 +339,7 @@ public:
+         , idle(idle)
+         , logLevel(logLevel)
+         , auth(auth)
+-        , backends{.socketPath = std::move(socketPath)}
++        , backends(std::move(backends))
+         , cpus(maxCores, nixcompat::buildCores())
+         , coord(coord)
+         , local(std::move(storeUri))
+@@ -1080,8 +1081,19 @@ public:
+             phase.next("build");
+             nixgrpc::Metrics::Held const building(metrics, "build_slot");
+             auto const share = cpus.take();
+-            res = backends.storedBuild(cancelled, localStore, drvPath, mode, limits, share.cores(), log);
++            std::optional<nixgrpc::BuildUsage> usage;
++            res = backends.storedBuild(cancelled, localStore, drvPath, mode, limits, share.cores(), log, usage);
+             phase.done();
++            if (usage) {
++                metrics.usage(usage->memoryPeak, usage->cpuSeconds);
++                nixgrpc::logLine(
++                    nixgrpc::LogLevel::info,
++                    {{"event", "build_usage"},
++                     {"drv", std::string(drvPath.to_string())},
++                     {"result", usage->result},
++                     {"memory_peak", std::to_string(usage->memoryPeak)},
++                     {"cpu_s", std::format("{:.2f}", usage->cpuSeconds)}});
++            }
+         } catch (nix::Error &) {
+             if (cancelled()) {
+                 throw nixgrpc::CancelledWait("build interrupted");
+@@ -1342,6 +1354,9 @@ auto sandboxPolicy(const nixgrpc::Options & options, bool listenFdsEmpty) -> nix
+         policy.writePaths.push_back(CanonicalPath::from(path));
+     }
+     policy.connectSockets.push_back(CanonicalPath::from(options.socketPath));
++    if (!options.buildSocket.empty()) {
++        policy.connectSockets.push_back(CanonicalPath::from(options.buildSocket));
++    }
+ 
+     // Only what the daemon binds itself: systemd hands over the main listener.
+     // An address we cannot read a TCP port from leaves binding unrestricted.
+@@ -1462,9 +1477,11 @@ try {
+          {"max_jobs", std::to_string(options.maxJobs)},
+          {"max_cores", std::to_string(options.maxCores)}});
+     NixRemoteService service(
+-        options.socketPath,
+         options.storeUri,
+         options.workerName,
++        {.socketPath = options.socketPath,
++         .buildSocket = options.buildSocket,
++         .buildResults = options.buildResults},
+         options.maxCores,
+         metrics,
+         idle,
+diff --git a/src/daemon/metrics.hh b/src/daemon/metrics.hh
+index d939e68..0dcf7b2 100644
+--- a/src/daemon/metrics.hh
++++ b/src/daemon/metrics.hh
+@@ -78,6 +78,17 @@ class Metrics
+              .Name("nix_grpc_build_input_seconds")
+              .Help("Wall time one build spent fetching its missing inputs")
+              .Register(*registry);
++    prometheus::Family<prometheus::Histogram> * memoryPeak =
++        &prometheus::BuildHistogram()
++             .Name("nix_grpc_build_memory_peak_bytes")
++             .Help("Most memory that the unit of one build held")
++             .Register(*registry);
++    prometheus::Counter * cpuSecondsCtr =
++        &prometheus::BuildCounter()
++             .Name("nix_grpc_build_cpu_seconds_total")
++             .Help("CPU time that the units of the builds took")
++             .Register(*registry)
++             .Add({});
+     prometheus::Family<prometheus::Gauge> * inflight =
+         &prometheus::BuildGauge()
+              .Name("nix_grpc_inflight")
+@@ -263,6 +274,17 @@ public:
+         double seconds = 0;
+     };
+ 
++    // What the unit of one build took.
++    void usage(uint64_t memoryPeakBytes, double cpuSeconds)
++    {
++        constexpr double mebibyte = 1024.0 * 1024;
++        static const prometheus::Histogram::BucketBoundaries sizes{
++            64 * mebibyte,   256 * mebibyte,  1024 * mebibyte,  2048 * mebibyte, 4096 * mebibyte,
++            8192 * mebibyte, 16384 * mebibyte, 32768 * mebibyte, 65536 * mebibyte};
++        memoryPeak->Add({}, sizes).Observe(static_cast<double>(memoryPeakBytes));
++        cpuSecondsCtr->Increment(cpuSeconds);
++    }
++
+     void inputs(const Inputs & counted)
+     {
+         inputsCtr->Add({{"state", "local"}}).Increment(static_cast<double>(counted.wanted - counted.fetched));
+diff --git a/src/daemon/options.cc b/src/daemon/options.cc
+index 82e39a1..dd11aaf 100644
+--- a/src/daemon/options.cc
++++ b/src/daemon/options.cc
+@@ -236,6 +236,10 @@ auto parseOptions(const std::vector<std::string_view> & args) -> Options
+                 throw nix::Error("--max-jobs expects an integer in 1..%d", sched::FreeIndex::maxSlots);
+             }
+             options.maxJobs = *jobs;
++        } else if (arg == "--build-socket") {
++            options.buildSocket = next();
++        } else if (arg == "--build-results") {
++            options.buildResults = next();
+         } else if (arg == "--max-cores") {
+             auto cores = parseInt<unsigned>(next());
+             if (!cores || *cores < 1) {
+@@ -267,6 +271,9 @@ auto parseOptions(const std::vector<std::string_view> & args) -> Options
+     if (!options.schedulerTokenFile.empty() && options.schedulerAddr.starts_with(plaintextScheme)) {
+         throw nix::Error("--scheduler-token-file with --scheduler http:// would send the token in clear");
+     }
++    if (options.buildSocket.empty() != options.buildResults.empty()) {
++        throw nix::Error("--build-socket and --build-results need each other");
++    }
+     if (!options.builder && !options.scheduler) {
+         throw nix::Error("--role: need at least one of builder, scheduler");
+     }
+diff --git a/src/daemon/options.hh b/src/daemon/options.hh
+index e393c6a..8970414 100644
+--- a/src/daemon/options.hh
++++ b/src/daemon/options.hh
+@@ -23,6 +23,11 @@ struct Options
+     std::string listen = "0.0.0.0:50051";
+     std::optional<std::chrono::seconds> idleTimeout;
+     std::string socketPath = "/nix/var/nix/daemon-socket/socket";
++    // Socket on which systemd starts one nix-daemon for each connection, so
++    // that a build runs in a unit of its own. Empty: builds use socketPath.
++    std::string buildSocket;
++    // Directory in which the unit of a build leaves what the build took.
++    std::string buildResults;
+     // Store URI for the native bulk RPCs. Defaults to the proxy socket.
+     std::string storeUri;
+     std::string tlsCert;

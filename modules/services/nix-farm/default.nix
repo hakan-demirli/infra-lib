@@ -740,6 +740,8 @@ in
       })
 
       (mkIf cfg.builder.enable {
+        system.nixBuilds.buildSocketGroup = group;
+
         services.nix-grpc-daemon = {
           scheduler = schedulerAddress;
           advertise = "\${NIX_FARM_ADDRESS}:${toString ports.daemon}";
@@ -747,6 +749,10 @@ in
           extraFlags = [
             "--max-cores"
             (toString config.system.nixBuilds.maxCores)
+            "--build-socket"
+            config.system.nixBuilds.buildSocket
+            "--build-results"
+            config.system.nixBuilds.buildResults
           ];
           minFree = "${toString cfg.builder.minFreeGiB}G";
         };

@@ -357,6 +357,10 @@ pkgs.testers.runNixOSTest {
           ran_on = build("first")
           assert len(ran_on) == 1 and ran_on <= worker_ids, f"{ran_on} is not a builder of {worker_ids}"
 
+      with subtest("the build ran in a unit of its own, and its builder knows what it took"):
+          usage = "journalctl -u nix-grpc-daemon -o cat | grep -c 'event=build_usage.*result=success' || true"
+          assert sum(int(worker.succeed(usage)) for worker in [worker1, worker2, worker3]) >= 1
+
       with subtest("independent builds run on more than one builder"):
           ran_on = build("spread", seconds=10, count=6)
           assert control_id not in ran_on and len(ran_on) >= 2, ran_on

@@ -22,6 +22,32 @@ let
   # After the first call the builder starts no process: it has no task left for one.
   forks = build "forks" "fork() { fork | fork & }; fork; i=0; while [ $i -lt 3000000 ]; do i=$((i + 1)); done; ulimit -u > $out";
   after = build "after" "echo after > $out";
+  ownUnit = build "own-unit" "cat /proc/self/cgroup > $out";
+
+  # A client of the build socket: it names its build, then it talks to the Nix daemon.
+  relay = pkgs.writeText "relay.py" ''
+    import socket
+    import sys
+    import threading
+
+    name, path = sys.argv[1], sys.argv[2]
+
+    def pump(source, sink):
+        while data := source.recv(65536):
+            sink.sendall(data)
+        sink.shutdown(socket.SHUT_WR)
+
+    server = socket.socket(socket.AF_UNIX)
+    server.bind(path)
+    server.listen()
+    while True:
+        client, _ = server.accept()
+        unit = socket.socket(socket.AF_UNIX)
+        unit.connect("/run/nix-builds/socket")
+        unit.sendall((name + "\n").encode())
+        threading.Thread(target=pump, args=(client, unit), daemon=True).start()
+        threading.Thread(target=pump, args=(unit, client), daemon=True).start()
+  '';
 in
 pkgs.testers.runNixOSTest {
   name = "nix-builds";
@@ -52,6 +78,8 @@ pkgs.testers.runNixOSTest {
       }
     ];
 
+    environment.systemPackages = [ pkgs.python3 ];
+
     virtualisation = {
       memorySize = 2048;
       additionalPaths = [ busybox ];
@@ -61,6 +89,8 @@ pkgs.testers.runNixOSTest {
   };
 
   testScript = ''
+    import json
+
     machine.wait_for_unit("multi-user.target")
 
     client = "NIX_REMOTE=daemon nix-build --no-out-link"
@@ -68,12 +98,13 @@ pkgs.testers.runNixOSTest {
     def build(expression):
         return machine.succeed(f"{client} {expression} 2>&1").splitlines()[-1]
 
-    cgroup = "/sys/fs/cgroup/builds.slice/nix-daemon.service"
+    slice = "/sys/fs/cgroup/builds.slice/builds-nix.slice"
+    cgroup = f"{slice}/nix-daemon.service"
     invocation = "systemctl show -p InvocationID --value nix-daemon.service"
 
     with subtest("a build runs in the builds slice and gets its share of the CPUs"):
         membership, cores = machine.succeed(f"cat {build('${placement}')}").split()
-        assert membership.startswith("0::/builds.slice/nix-daemon.service"), membership
+        assert membership.startswith("0::/builds.slice/builds-nix.slice/nix-daemon.service"), membership
         assert cores == "2", cores
         machine.succeed("grep -qx 'max-jobs = 2' /etc/nix/nix.conf")
 
@@ -81,8 +112,8 @@ pkgs.testers.runNixOSTest {
         assert machine.succeed("cat /sys/fs/cgroup/builds.slice/cpu.weight").strip() == "20"
         assert machine.succeed("cat /sys/fs/cgroup/builds.slice/cpu.max").split()[0] == "max"
         limit = str(${toString memoryMib} * 1024**2)
-        assert machine.succeed(f"cat {cgroup}/memory.max").strip() == limit
-        assert machine.succeed(f"cat {cgroup}/memory.swap.max").strip() == "0"
+        assert machine.succeed(f"cat {slice}/memory.max").strip() == limit
+        assert machine.succeed(f"cat {slice}/memory.swap.max").strip() == "0"
 
     with subtest("a build over the memory limit fails, and the daemon stays up"):
         run = machine.succeed(invocation)
@@ -102,5 +133,27 @@ pkgs.testers.runNixOSTest {
     with subtest("a build that forks without end stops at its limit, and the next build works"):
         assert machine.succeed(f"cat {build('${forks}')}").strip() == "128"
         assert machine.succeed(f"cat {build('${after}')}").strip() == "after"
+
+    def on_socket(name, expression):
+        machine.succeed(f"python3 ${relay} {name} /tmp/{name}.sock > /dev/null 2>&1 & echo $! > /tmp/{name}.pid")
+        machine.wait_until_succeeds(f"test -S /tmp/{name}.sock")
+        status, output = machine.execute(f"NIX_REMOTE=unix:///tmp/{name}.sock nix-build --no-out-link {expression} 2>&1")
+        machine.succeed(f"kill $(cat /tmp/{name}.pid)")
+        machine.wait_until_succeeds(f"test -e /run/nix-builds/results/{name}")
+        return status, output, json.loads(machine.succeed(f"cat /run/nix-builds/results/{name}"))
+
+    with subtest("a build on the build socket runs in a unit of its own, and the unit says what the build took"):
+        status, output, usage = on_socket("own-unit", "${ownUnit}")
+        assert status == 0, output
+        membership = machine.succeed(f"cat {output.splitlines()[-1]}").strip()
+        assert membership.startswith("0::/builds.slice/builds-nix.slice/nix-build@"), membership
+        assert usage["result"] == "success" and usage["memory_peak"] > 0 and usage["cpu_usec"] > 0, usage
+
+    with subtest("a build on the build socket over the memory limit ends with its unit, and the unit says why"):
+        run = machine.succeed(invocation)
+        status, output, usage = on_socket("over-the-limit", "${hog}")
+        assert status != 0 and usage["result"] == "oom-kill", (output, usage)
+        assert machine.succeed(invocation) == run, "the nix daemon restarted"
+        assert machine.succeed("systemctl list-units --all --no-legend 'nix-build@*' | wc -l").strip() == "0"
   '';
 }

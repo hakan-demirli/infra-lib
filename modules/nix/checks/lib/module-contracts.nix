@@ -815,10 +815,11 @@ let
     nix-builds-run-in-the-builds-slice-with-a-memory-limit =
       let
         daemon = nixBuilds.systemd.services.nix-daemon.serviceConfig;
+        slice = nixBuilds.systemd.slices.builds-nix.sliceConfig;
       in
-      daemon.Slice == "builds.slice"
-      && daemon.MemoryMax == "16384M"
-      && daemon.MemorySwapMax == 0
+      daemon.Slice == "builds-nix.slice"
+      && slice.MemoryMax == "16384M"
+      && slice.MemorySwapMax == 0
       && daemon.LimitNPROC == 16384
       && daemon.OOMPolicy == "continue"
       && !(daemon ? CPUQuota)
@@ -853,7 +854,12 @@ let
         daemon.extraFlags == [
           "--max-cores"
           "2"
+          "--build-socket"
+          "/run/nix-builds/socket"
+          "--build-results"
+          "/run/nix-builds/results"
         ]
+      && nixFarmBuilder.systemd.sockets.nix-build.socketConfig.SocketGroup == "nix-farm"
       && daemon.minFree == "20G"
       && unit.Slice == "builds.slice"
       && !nixFarmBuilder.services.niks3.enable
@@ -880,7 +886,7 @@ let
       && !nixFarmOutsider.programs.nix-grpc-store.enable;
     nix-builds-leave-a-host-without-limits-alone =
       !nixBuildsUnset.system.nixBuilds.enable
-      && !(nixBuildsUnset.systemd.services.nix-daemon.serviceConfig ? MemoryMax)
+      && !(nixBuildsUnset.systemd.slices ? builds-nix)
       && !(nixBuildsUnset.systemd.slices ? builds);
   };
 
