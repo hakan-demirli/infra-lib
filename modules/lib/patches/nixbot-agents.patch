@@ -1892,14 +1892,15 @@ index 0000000..bb7cbb6
 +        )
 diff --git a/nixbot/nixbot/agents/source.py b/nixbot/nixbot/agents/source.py
 new file mode 100644
-index 0000000..965a052
+index 0000000..ca93eef
 --- /dev/null
 +++ b/nixbot/nixbot/agents/source.py
-@@ -0,0 +1,215 @@
+@@ -0,0 +1,216 @@
 +"""How the commit of a run gets to the agent.
 +
 +The service already holds the exact commit it wants evaluated: for a
-+pull request this is a merge commit that exists nowhere else. It sends
++pull request behind its base this is a merge commit that exists nowhere
++else. It sends
 +that commit as a git bundle, so the agent needs no forge credentials
 +and evaluates the same revision the service recorded.
 +
@@ -2792,6 +2793,31 @@ index 31aebd9..b50f898 100644
                  await group.reap()
              await pump_task
              if timed_out:
+diff --git a/nixbot/nixbot/gitrepo.py b/nixbot/nixbot/gitrepo.py
+index bb8af69..7cdbebd 100644
+--- a/nixbot/nixbot/gitrepo.py
++++ b/nixbot/nixbot/gitrepo.py
+@@ -238,6 +238,11 @@ class Worktree:
+     ) -> None:
+         """Merge `head_sha` into the currently checked-out base branch.
+ 
++        A head that has the base in it is checked out as it is: the
++        evaluation then sees the commit that lands, and a flake that
++        puts its revision in its outputs gives the outputs of that
++        commit. Only a head behind the base gets a merge commit.
++
+         Raises MergeConflictError on conflict. The caller fails the
+         build and reports the status on the head SHA.
+         """
+@@ -249,7 +254,7 @@ class Worktree:
+                     "-c",
+                     "user.email=nixbot@localhost",
+                     "merge",
+-                    "--no-ff",
++                    "--ff",
+                     "-m",
+                     f"merge {head_sha} into base",
+                     head_sha,
 diff --git a/nixbot/nixbot/memory.py b/nixbot/nixbot/memory.py
 index 041fb28..17d6583 100644
 --- a/nixbot/nixbot/memory.py
@@ -3770,6 +3796,48 @@ index b447041..5d35406 100644
  async def run_build(
      tmp_path: Path,
      settings: BuildSettings | None = None,
+diff --git a/nixbot/nixbot/tests/test_gitrepo.py b/nixbot/nixbot/tests/test_gitrepo.py
+index 98f6a3e..d60c87e 100644
+--- a/nixbot/nixbot/tests/test_gitrepo.py
++++ b/nixbot/nixbot/tests/test_gitrepo.py
+@@ -93,6 +93,37 @@ async def test_pr_merge_and_tree_hash_dedup(
+     assert tree1 == tree2
+ 
+ 
++async def test_pr_on_the_base_tip_is_evaluated_as_its_own_commit(
++    manager: RepoManager, upstream: Path
++) -> None:
++    base = git(upstream, "rev-parse", "HEAD")
++    git(upstream, "checkout", "-b", "pr")
++    (upstream / "feature.txt").write_text("feature\n")
++    git(upstream, "add", ".")
++    git(upstream, "commit", "-m", "feature")
++    head = git(upstream, "rev-parse", "HEAD")
++    git(upstream, "checkout", "main")
++    await fetch(manager, upstream)
++
++    wt = await manager.checkout_for_build(KEY, "b1", base_commit=base, head_commit=head)
++    assert await wt.rev_parse("HEAD") == head
++    await manager.remove_worktree(wt)
++
++    # A base that moved on: the merge is a commit of its own.
++    (upstream / "other.txt").write_text("other\n")
++    git(upstream, "add", ".")
++    git(upstream, "commit", "-m", "other")
++    moved = git(upstream, "rev-parse", "HEAD")
++    await fetch(manager, upstream)
++    wt = await manager.checkout_for_build(
++        KEY, "b2", base_commit=moved, head_commit=head
++    )
++    assert await wt.rev_parse("HEAD") not in (head, moved)
++    assert (wt.path / "feature.txt").exists()
++    assert (wt.path / "other.txt").exists()
++    await manager.remove_worktree(wt)
++
++
+ async def test_merge_conflict_raises(manager: RepoManager, upstream: Path) -> None:
+     git(upstream, "checkout", "-b", "pr")
+     (upstream / "file.txt").write_text("pr version\n")
 diff --git a/nixbot/nixbot/tests/test_orchestrator.py b/nixbot/nixbot/tests/test_orchestrator.py
 index b71c12b..05b6baa 100644
 --- a/nixbot/nixbot/tests/test_orchestrator.py
