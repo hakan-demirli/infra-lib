@@ -1,0 +1,4352 @@
+diff --git a/README.md b/README.md
+index 5f25956..4f5b8b3 100644
+--- a/README.md
++++ b/README.md
+@@ -46,7 +46,8 @@ Additionally, you can find real-world examples at the end of this document.
+ The service runs on one machine; to support multiple architectures and to scale
+ out builds, configure
+ [nix remote builders](https://nixos.org/manual/nix/stable/advanced-topics/distributed-builds).
+-For a practical NixOS example, see
++To evaluate on other machines too, see [agents](./docs/AGENTS.md). For a
++practical NixOS example, see
+ [this remote builder configuration](https://github.com/Mic92/dotfiles/blob/main/machines/eve/modules/remote-builder.nix).
+ 
+ ## Migrating from buildbot-nix
+diff --git a/checks/default.nix b/checks/default.nix
+index af4991d..5e9259b 100644
+--- a/checks/default.nix
++++ b/checks/default.nix
+@@ -23,6 +23,7 @@ in
+ }
+ // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+   nixbot = import ./nixbot.nix checkArgs;
++  nixbot-agents = import ./nixbot-agents.nix checkArgs;
+   nixbot-gitlab = import ./nixbot-gitlab.nix checkArgs;
+   nixbot-workload-identity = import ./nixbot-workload-identity.nix checkArgs;
+ }
+diff --git a/checks/nixbot-agents.nix b/checks/nixbot-agents.nix
+new file mode 100644
+index 0000000..34b7865
+--- /dev/null
++++ b/checks/nixbot-agents.nix
+@@ -0,0 +1,371 @@
++let
++  agents = [
++    "agent1"
++    "agent2"
++  ];
++  repositories = [
++    "first"
++    "second"
++  ];
++
++  # A check that takes long enough to lose an agent in the middle. The
++  # sandbox has a shell and no other program, so the check reads the
++  # clock of the kernel. The token makes each push a new derivation.
++  testFlake =
++    pkgs:
++    let
++      system = pkgs.stdenv.hostPlatform.system;
++    in
++    ''
++      {
++        outputs = { self }: {
++          checks.${system}.slow = derivation {
++            name = "slow";
++            system = "${system}";
++            builder = "/bin/sh";
++            args = [
++              "-c"
++              "echo token-0; read s r < /proc/uptime; s=\''${s%.*}; while read n r < /proc/uptime && [ $((\''${n%.*} - s)) -lt 20 ]; do :; done; echo done > $out"
++            ];
++          };
++        };
++      }
++    '';
++
++  # Test-only keys: one CA, a certificate for the service and one for
++  # each agent.
++  pki =
++    pkgs:
++    pkgs.runCommand "nixbot-agents-pki" { nativeBuildInputs = [ pkgs.openssl ]; } ''
++      mkdir $out
++      cd $out
++      openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
++        -keyout ca.key -out ca.crt -subj "/CN=test-ca" -days 3650 2> /dev/null
++      issue() {
++        openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
++          -keyout "$1.key" -out "$1.csr" -subj "/CN=$2" 2> /dev/null
++        openssl x509 -req -in "$1.csr" -CA ca.crt -CAkey ca.key -CAcreateserial \
++          -days 3650 -extfile <(printf 'subjectAltName=DNS:%s\n' "$1") \
++          -out "$1.crt" 2> /dev/null
++      }
++      issue service service
++      ${pkgs.lib.concatMapStringsSep "\n" (name: "issue ${name} ci-${name}") agents}
++      chmod 0444 *.key
++    '';
++
++  agentNode =
++    name:
++    { self, pkgs, ... }:
++    {
++      imports = [ self.nixosModules.nixbot-agent ];
++
++      services.nixbot-agent = {
++        enable = true;
++        serverHost = "service";
++        tls = {
++          certFile = "${pki pkgs}/${name}.crt";
++          keyFile = "${pki pkgs}/${name}.key";
++          caFile = "${pki pkgs}/ca.crt";
++        };
++        heartbeatInterval = 1;
++        heartbeatTimeout = 5;
++      };
++
++      nix.settings.experimental-features = [
++        "nix-command"
++        "flakes"
++      ];
++    };
++in
++(import ./lib.nix) {
++  name = "nixbot-agents";
++  nodes = {
++    # Forgejo and nixbot. It evaluates and builds nothing itself.
++    service =
++      {
++        self,
++        config,
++        pkgs,
++        ...
++      }:
++      {
++        imports = [ self.nixosModules.nixbot ];
++
++        services.forgejo = {
++          enable = true;
++          settings = {
++            server = {
++              HTTP_PORT = 3742;
++              ROOT_URL = "http://localhost:3742/";
++            };
++            security.INSTALL_LOCK = true;
++            webhook.ALLOWED_HOST_LIST = "loopback";
++          };
++          database.type = "sqlite3";
++        };
++
++        services.nixbot = {
++          enable = true;
++          domain = "localhost";
++          # nixbot's Gitea integration is the one for Forgejo.
++          gitea = {
++            enable = true;
++            instanceUrl = "http://localhost:3742";
++            tokenFile = "/var/lib/secrets/forge-token";
++            topic = "nixbot";
++          };
++          agents = {
++            enable = true;
++            host = "::";
++            tls = {
++              certFile = "${pki pkgs}/service.crt";
++              keyFile = "${pki pkgs}/service.key";
++              clientCaFile = "${pki pkgs}/ca.crt";
++            };
++            clientNames = [ "ci-*" ];
++            heartbeatInterval = 1;
++            heartbeatTimeout = 5;
++          };
++        };
++
++        nix.settings.experimental-features = [
++          "nix-command"
++          "flakes"
++        ];
++
++        environment.systemPackages = [
++          pkgs.git
++          pkgs.curl
++          pkgs.jq
++        ];
++
++        networking.firewall.enable = false;
++
++        systemd.services.setup-forge = {
++          wantedBy = [ "multi-user.target" ];
++          after = [ "forgejo.service" ];
++          requires = [ "forgejo.service" ];
++          before = [ "nixbot.service" ];
++          requiredBy = [ "nixbot.service" ];
++          path = [
++            config.services.forgejo.package
++            pkgs.git
++            pkgs.curl
++            pkgs.jq
++            pkgs.coreutils
++            pkgs.util-linux
++            pkgs.bash
++          ];
++          serviceConfig = {
++            Type = "oneshot";
++            RemainAfterExit = true;
++            Environment = "HOME=/root";
++          };
++          script = ''
++            set -x
++            timeout 60 bash -c 'until curl -fs http://localhost:3742/api/v1/version; do sleep 1; done'
++
++            cd /var/lib/forgejo
++            runuser -u forgejo -- \
++              env FORGEJO_WORK_DIR=/var/lib/forgejo \
++              FORGEJO_CUSTOM=/var/lib/forgejo/custom \
++              forgejo admin user create \
++              --config /var/lib/forgejo/custom/conf/app.ini \
++              --username forge-admin \
++              --password testpassword123 \
++              --email admin@example.com \
++              --admin \
++              --must-change-password=false
++
++            TOKEN=$(curl -fs -X POST \
++              -H "Content-Type: application/json" \
++              -d '{"name":"nixbot-token","scopes":["write:repository","write:user","write:organization"]}' \
++              -u "forge-admin:testpassword123" \
++              http://localhost:3742/api/v1/users/forge-admin/tokens | jq -r .sha1)
++
++            mkdir -p /var/lib/secrets
++            echo "$TOKEN" > /var/lib/secrets/forge-token
++            chmod 644 /var/lib/secrets/forge-token
++            cp /var/lib/secrets/forge-token /tmp/forge-token
++
++            for repo in ${toString repositories}; do
++              curl -fs -X POST \
++                -H "Authorization: token $TOKEN" \
++                -H "Content-Type: application/json" \
++                -d "{\"name\":\"$repo\",\"private\":false,\"default_branch\":\"master\"}" \
++                http://localhost:3742/api/v1/user/repos
++
++              curl -fs -X PUT \
++                -H "Authorization: token $TOKEN" \
++                -H "Content-Type: application/json" \
++                -d '{"topics":["nixbot"]}' \
++                "http://localhost:3742/api/v1/repos/forge-admin/$repo/topics"
++
++              rm -rf "/tmp/$repo"
++              mkdir -p "/tmp/$repo"
++              cd "/tmp/$repo"
++              git init -b master
++              git config user.name test
++              git config user.email test@example.com
++              cat > flake.nix <<'EOF'
++            ${testFlake pkgs}
++            EOF
++              git add flake.nix
++              git commit -m "initial commit"
++              git remote add origin "http://forge-admin:testpassword123@localhost:3742/forge-admin/$repo.git"
++              git push -u origin master
++            done
++          '';
++        };
++      };
++  }
++  // builtins.listToAttrs (
++    map (name: {
++      inherit name;
++      value = agentNode name;
++    }) agents
++  );
++
++  testScript = ''
++    import json
++
++    agents = {"agent1": agent1, "agent2": agent2}
++    pushes = 0
++
++    def service_log(message):
++        """Entries of the service log with this message."""
++        out = service.succeed("journalctl -u nixbot.service -o cat --no-pager")
++        entries = []
++        for line in out.splitlines():
++            try:
++                entry = json.loads(line)
++            except ValueError:
++                continue
++            if isinstance(entry, dict) and entry.get("msg") == message:
++                entries.append(entry)
++        return entries
++
++    def evaluations(machine, unit):
++        return int(
++            machine.succeed(
++                f"journalctl -u {unit} -o cat --no-pager | grep -c 'starting evaluation' || true"
++            )
++        )
++
++    def push(repo):
++        """A new derivation in `repo`. Returns the commit."""
++        global pushes
++        pushes += 1
++        service.succeed(
++            f"cd /tmp/{repo} && "
++            f"sed -i 's/token-[0-9]*/token-{pushes}/' flake.nix && "
++            "git commit -qam trigger && git push -q origin master"
++        )
++        return service.succeed(f"git -C /tmp/{repo} rev-parse master").strip()
++
++    def statuses(repo, sha):
++        out = service.succeed(
++            "TOKEN=$(cat /tmp/forge-token); "
++            "curl -fs -H \"Authorization: token $TOKEN\" "
++            f"http://localhost:3742/api/v1/repos/forge-admin/{repo}/statuses/{sha}"
++        )
++        return {
++            s["context"]: s["status"]
++            for s in reversed(json.loads(out))
++        }
++
++    def succeeded(repo, sha):
++        def check(_ignore):
++            done = statuses(repo, sha)
++            print(done)
++            return (
++                done.get("nixbot/nix-eval") == "success"
++                and done.get("nixbot/nix-build") == "success"
++            )
++        return check
++
++    start_all()
++
++    with subtest("the agents connect to the service"):
++        service.wait_for_unit("nixbot.service")
++        for agent in agents.values():
++            agent.wait_for_unit("nixbot-agent.service")
++        retry(
++            lambda _: {e["agent"] for e in service_log("agent connected")} == set(agents),
++            timeout_seconds=120,
++        )
++
++    with subtest("the webhooks of both repositories are registered"):
++        def hooks_registered(_ignore):
++            for repo in ${builtins.toJSON repositories}:
++                out = service.succeed(
++                    "TOKEN=$(cat /tmp/forge-token); "
++                    "curl -fs -H \"Authorization: token $TOKEN\" "
++                    f"http://localhost:3742/api/v1/repos/forge-admin/{repo}/hooks"
++                )
++                if not json.loads(out):
++                    return False
++            return True
++
++        retry(hooks_registered, timeout_seconds=180)
++
++    with subtest("the service builds the first commit of each repository on an agent"):
++        for repo in ${builtins.toJSON repositories}:
++            sha = service.succeed(f"git -C /tmp/{repo} rev-parse master").strip()
++            retry(succeeded(repo, sha), timeout_seconds=300)
++        assert evaluations(service, "nixbot.service") == 0
++
++    with subtest("a push is evaluated and built on an agent, not on the service"):
++        before = len(service_log("run leased to agent"))
++        evaluated = sum(evaluations(a, "nixbot-agent.service") for a in agents.values())
++        sha = push("first")
++        retry(succeeded("first", sha), timeout_seconds=300)
++        assert evaluations(service, "nixbot.service") == 0
++        assert (
++            sum(evaluations(a, "nixbot-agent.service") for a in agents.values())
++            == evaluated + 1
++        )
++        leases = service_log("run leased to agent")[before:]
++        assert len(leases) == 1, leases
++        # The derivation is in the store of the agent only.
++        built_on = agents[leases[0]["agent"]]
++        built_on.succeed("ls /nix/store | grep -- '-slow$'")
++        service.fail("ls /nix/store | grep -- '-slow$'")
++
++    with subtest("two runs at the same time are on two agents"):
++        before = len(service_log("run leased to agent"))
++        shas = {repo: push(repo) for repo in ${builtins.toJSON repositories}}
++        retry(
++            lambda _: len(service_log("run leased to agent")) == before + 2,
++            timeout_seconds=120,
++        )
++        leases = service_log("run leased to agent")[before:]
++        assert {lease["agent"] for lease in leases} == set(agents), leases
++        for repo, sha in shas.items():
++            retry(succeeded(repo, sha), timeout_seconds=300)
++
++    with subtest("a run moves to the other agent when its agent is lost"):
++        before = len(service_log("run leased to agent"))
++        sha = push("first")
++        retry(
++            lambda _: len(service_log("run leased to agent")) == before + 1,
++            timeout_seconds=120,
++        )
++        first = service_log("run leased to agent")[-1]["agent"]
++        other = next(name for name in agents if name != first)
++        # The run is in its build: the evaluation is done.
++        retry(
++            lambda _: statuses("first", sha).get("nixbot/nix-eval") == "success",
++            timeout_seconds=120,
++        )
++        agents[first].crash()
++        retry(
++            lambda _: len(service_log("agent lost, starting the run again")) == 1,
++            timeout_seconds=60,
++        )
++        retry(succeeded("first", sha), timeout_seconds=300)
++        leases = service_log("run leased to agent")[before:]
++        assert [lease["agent"] for lease in leases] == [first, other], leases
++        assert evaluations(service, "nixbot.service") == 0
++  '';
++}
+diff --git a/docs/AGENTS.md b/docs/AGENTS.md
+new file mode 100644
+index 0000000..90e835c
+--- /dev/null
++++ b/docs/AGENTS.md
+@@ -0,0 +1,115 @@
++# Agents
++
++By default one machine does everything: it receives the webhooks, evaluates,
++starts the builds and serves the web UI. With agents, other machines evaluate
++and start the builds. The service keeps what must be in one place: the queue,
++the database, the commit statuses, the logs, the web UI and the effects.
++
++Use agents when the evaluations are too much for the machine that runs the
++service, or when one machine is not enough for the evaluations of all open pull
++requests.
++
++## How a build runs
++
++1. The service receives the webhook, fetches the commit and creates the build,
++   as it does without agents.
++2. The build waits until an agent has a free evaluation slot. The service picks
++   the agent with the fewest builds and leases it for the build.
++3. The service sends the commit to the agent as a git bundle. The agent keeps a
++   clone of each repository, so a later bundle only holds what is new. The agent
++   needs no access to the forge.
++4. The agent fetches the flake inputs and evaluates. Jobs and warnings show up
++   in the web UI while the evaluation runs.
++5. The service asks the same agent to start `nix build` for each attribute. The
++   build client needs the derivations of the evaluation in its local store, so a
++   build stays on one agent. The output of `nix build` goes to the service,
++   which keeps the logs.
++6. When the build ends, the agent drops its checkout.
++
++Where the derivations are built is a separate question. With
++[`buildStore`](../nixosModules/nixbot.nix), the agent hands them to a build
++farm, and its own machine only runs the evaluator and the build clients. Without
++it, the agent builds in its own store.
++
++Effects run on the service. They need the secrets of the service, and they
++evaluate what they need themselves.
++
++## When an agent is lost
++
++The service and each agent send a ping at `heartbeatInterval` and give the
++connection up when nothing arrived for `heartbeatTimeout`.
++
++- The agent stops every process it ran for the service and drops its checkouts.
++  Then it connects again.
++- The service starts the builds of that agent again, on another agent. They
++  begin at the evaluation, because the derivations were in the store of the lost
++  agent. What was built and is in the build store is not built again.
++- A build that loses its agent `runAttempts` times fails.
++
++A restart of the service has the same effect on the agents: they stop their work
++and connect again.
++
++## Setup
++
++The service and the agents authenticate each other with certificates of one CA.
++An agent runs what the service sends, and the service trusts what an agent
++returns, so both sides check the other.
++
++On the service:
++
++```nix
++services.nixbot.agents = {
++  enable = true;
++  tls = {
++    certFile = "/run/keys/ci.crt";
++    keyFile = "/run/keys/ci.key";
++    clientCaFile = "/run/keys/ca.crt";
++  };
++  # Optional: only certificates with these common names are agents.
++  clientNames = [ "agent-*" ];
++};
++networking.firewall.allowedTCPPorts = [ 8011 ];
++```
++
++On each agent, with `nixbot.nixosModules.nixbot-agent`:
++
++```nix
++services.nixbot-agent = {
++  enable = true;
++  serverHost = "ci.example.org";
++  tls = {
++    certFile = "/run/keys/agent.crt";
++    keyFile = "/run/keys/agent.key";
++    caFile = "/run/keys/ca.crt";
++  };
++  # Evaluations at the same time on this machine.
++  evalSlots = 2;
++};
++```
++
++The certificate of the service must name `serverHost`, or the name in
++`tls.serverName`. Both sides read the certificates from disk for each new
++connection, so they can be replaced without a restart of the agent; the service
++reloads its own once an hour.
++
++The evaluation options of the service (`evalConcurrency`, `evalCommand`,
++`evalWorkerCount`, `evalMaxMemorySize`) have no effect with agents. Each agent
++has its own, because they depend on the machine. `buildConcurrency` still limits
++how many attributes build at the same time over all agents; its default is the
++CPU count of the service, which is too low for a service that only coordinates.
++
++## Limits
++
++- `uploaders` cannot be combined with agents: the outputs are not in the store
++  of the service. Use `buildStore` with a cache.
++- `buildStore.oidcAudience` cannot be combined with agents: the token of a build
++  is a file on the service.
++- Private flake inputs over SSH are not fetched on agents. A netrc token for the
++  forge is passed on.
++
++## Metrics
++
++`/metrics` has `nixbot_agent_eval_slots`, `nixbot_agent_evaluations` and
++`nixbot_agent_runs` for each connected agent, and `nixbot_agent_waiting_runs`.
++No connected agent and waiting runs that do not go down mean that builds are
++stuck.
+diff --git a/flake.nix b/flake.nix
+index b668324..84d0667 100644
+--- a/flake.nix
++++ b/flake.nix
+@@ -58,6 +58,7 @@
+         in
+         {
+           nixbot = ./nixosModules/nixbot.nix;
++          nixbot-agent = ./nixosModules/nixbot-agent.nix;
+           buildbot-nix = alias "buildbot-nix";
+           buildbot-master = alias "buildbot-master";
+           buildbot-worker = alias "buildbot-worker";
+diff --git a/nixbot/nixbot/agents/__init__.py b/nixbot/nixbot/agents/__init__.py
+new file mode 100644
+index 0000000..d03c65a
+--- /dev/null
++++ b/nixbot/nixbot/agents/__init__.py
+@@ -0,0 +1,15 @@
++"""Agents run the Nix side of a build on other machines.
++
++The service keeps the queue, the database, the forge statuses, the logs
++and the web UI. An agent connects to the service, takes a run and does
++what needs a Nix store: it fetches the flake inputs, evaluates, and
++starts the `nix build` clients. One run stays on one agent, because the
++build client needs the derivations of the evaluation in its local store.
++
++- `wire`: frames on the connection between the service and an agent.
++- `pool`: service side. Connections, placement, the lease of a run.
++- `remote`: service side. The orchestrator's evaluator and build
++  executor, implemented on top of a lease.
++- `source`: how the commit of a run gets to the agent.
++- `daemon`: the agent process.
++"""
+diff --git a/nixbot/nixbot/agents/config.py b/nixbot/nixbot/agents/config.py
+new file mode 100644
+index 0000000..9c5d9f8
+--- /dev/null
++++ b/nixbot/nixbot/agents/config.py
+@@ -0,0 +1,68 @@
++"""Configuration of the agent process."""
++
++from __future__ import annotations
++
++import json
++import socket
++from pathlib import Path
++
++from pydantic import BaseModel, ConfigDict, Field, model_validator
++
++from nixbot.config import LOOPBACK_HOSTS, ConfigError
++
++
++class AgentTlsConfig(BaseModel):
++    model_config = ConfigDict(extra="forbid")
++
++    # The agent's own certificate: the service only accepts agents
++    # whose certificate its CA signed.
++    cert_file: Path
++    key_file: Path
++    # CA of the service's certificate.
++    ca_file: Path
++    # Name in the service's certificate when it is not `server_host`.
++    server_name: str | None = None
++
++
++class AgentConfig(BaseModel):
++    model_config = ConfigDict(extra="forbid")
++
++    server_host: str = "127.0.0.1"
++    server_port: int = 8011
++    tls: AgentTlsConfig | None = None
++
++    # How the agent shows up in the service's logs.
++    name: str = Field(default_factory=socket.gethostname)
++    # Clones, checkouts of the runs and their gc-roots.
++    state_dir: Path = Path("/var/lib/nixbot-agent")
++
++    # Evaluations at the same time. An evaluation takes up to
++    # (eval_worker_count + 1) * eval_max_memory_size MiB.
++    eval_slots: int = Field(default=1, ge=1)
++    # See nixbot.nix_eval.EvalSettings.command.
++    eval_command: list[str] = ["nix-eval-jobs"]
++    eval_worker_count: int | None = None
++    eval_max_memory_size: int = 4096
++    eval_writable_paths: list[Path] = []
++
++    heartbeat_interval: float = 10
++    heartbeat_timeout: float = 30
++    # Seconds between attempts to reach the service.
++    reconnect_delay: float = 5
++
++    @model_validator(mode="after")
++    def _plain_text_only_on_loopback(self) -> AgentConfig:
++        # The agent runs what the service sends.
++        if self.tls is None and self.server_host not in LOOPBACK_HOSTS:
++            msg = "tls is required unless server_host is a loopback address"
++            raise ValueError(msg)
++        return self
++
++    @classmethod
++    def load(cls, path: Path) -> AgentConfig:
++        try:
++            data = json.loads(path.read_text())
++        except (OSError, json.JSONDecodeError) as e:
++            msg = f"Failed to load config from {path}: {e}"
++            raise ConfigError(msg) from e
++        return cls.model_validate(data)
+diff --git a/nixbot/nixbot/agents/daemon.py b/nixbot/nixbot/agents/daemon.py
+new file mode 100644
+index 0000000..de2fdda
+--- /dev/null
++++ b/nixbot/nixbot/agents/daemon.py
+@@ -0,0 +1,539 @@
++"""The agent process.
++
++It connects to the service and does what the service asks for a run:
++take the commit, fetch the flake inputs, evaluate, start `nix build`.
++The commands are the ones the service runs itself without agents
++(`EvalRunner`, `build_nix_command`), with the paths of this machine.
++
++Everything the agent holds belongs to the connection. When the
++connection ends, it stops all processes and drops all checkouts: the
++service has given the runs to another agent by then.
++"""
++
++from __future__ import annotations
++
++import argparse
++import asyncio
++import contextlib
++import logging
++import re
++import shutil
++import signal
++import ssl
++import tempfile
++from dataclasses import dataclass, field
++from pathlib import Path
++from typing import TYPE_CHECKING, Any
++
++from nixbot_effects.proc import ProcessGroup
++
++from nixbot.config import BuildStoreConfig
++from nixbot.executor import STREAM_LIMIT, BuildSettings, build_nix_command
++from nixbot.flake_prefetch import PrefetchError, prefetch_flake_inputs
++from nixbot.gcroots import safe_attr_filename
++from nixbot.gitrepo import FetchCredentials, netrc_file
++from nixbot.log import setup_logging
++from nixbot.memory import calculate_eval_workers, configured_eval_workers
++from nixbot.models import NixEvalJob, NixEvalJobSuccess
++from nixbot.nix_eval import (
++    CgroupLimiter,
++    EvalError,
++    EvalOOMError,
++    EvalRunner,
++    EvalSettings,
++)
++from nixbot.repo_config import BranchConfig
++
++from .config import AgentConfig
++from .source import SourceCache, SourceError, is_object_name
++from .wire import (
++    DATA_CHUNK_SIZE,
++    PROTOCOL_VERSION,
++    Channel,
++    ConnectionLostError,
++    Data,
++    Message,
++)
++
++if TYPE_CHECKING:
++    from collections.abc import Awaitable, Callable, Iterator
++
++    from .config import AgentTlsConfig
++
++logger = logging.getLogger(__name__)
++
++WELCOME_TIMEOUT = 30
++# Chunks of an incoming bundle that wait for the disk.
++UPLOAD_QUEUE_CHUNKS = 64
++# Evaluation jobs are sent in frames of about this size.
++JOBS_FRAME_BYTES = 4 * 1024 * 1024
++
++_RUN_NAME = re.compile(r"[0-9A-Za-z_-]{1,64}")
++_EXPORT_REF = re.compile(r"refs/nixbot/export/[0-9A-Za-z_-]{1,64}")
++
++
++class AgentRefusedError(Exception):
++    """The service does not accept this agent."""
++
++
++class RequestError(Exception):
++    """A request failed in a way the service knows how to report."""
++
++    def __init__(self, message: str, *, kind: str) -> None:
++        super().__init__(message)
++        self.kind = kind
++
++
++@dataclass
++class _Run:
++    repo: str
++    directory: Path
++
++    @property
++    def worktree(self) -> Path:
++        return self.directory / "worktree"
++
++    @property
++    def gcroots(self) -> Path:
++        return self.directory / "gcroots"
++
++
++def client_ssl_context(tls: AgentTlsConfig) -> ssl.SSLContext:
++    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
++    context.minimum_version = ssl.TLSVersion.TLSv1_3
++    context.load_verify_locations(tls.ca_file)
++    context.load_cert_chain(tls.cert_file, tls.key_file)
++    return context
++
++
++@dataclass
++class Agent:
++    config: AgentConfig
++    sources: SourceCache = field(init=False)
++    eval_runner: EvalRunner = field(init=False)
++
++    def __post_init__(self) -> None:
++        self.sources = SourceCache(self.config.state_dir / "repos")
++        self.eval_runner = EvalRunner(limiter=CgroupLimiter.create())
++
++    @property
++    def runs_dir(self) -> Path:
++        return self.config.state_dir / "runs"
++
++    async def run(self) -> None:
++        """Serve the service until cancelled, reconnecting forever."""
++        while True:
++            try:
++                await self.serve_once()
++            except AgentRefusedError as e:
++                logger.error("the service refused this agent: %s", e)  # noqa: TRY400
++            except (ConnectionLostError, OSError, ssl.SSLError, TimeoutError) as e:
++                logger.warning("connection to the service lost: %s", e)
++            await asyncio.sleep(self.config.reconnect_delay)
++
++    async def serve_once(self) -> None:
++        """One connection: from the handshake until it is lost."""
++        tls = self.config.tls
++        # A new context for each connection: certificates on disk are
++        # replaced before they expire.
++        context = client_ssl_context(tls) if tls is not None else None
++        reader, writer = await asyncio.open_connection(
++            self.config.server_host,
++            self.config.server_port,
++            ssl=context,
++            server_hostname=(tls.server_name if tls is not None else None),
++        )
++        session = Session(self, Channel(reader, writer))
++        try:
++            await session.run()
++        finally:
++            await session.aclose()
++
++
++class Session:
++    def __init__(self, agent: Agent, channel: Channel) -> None:
++        self.agent = agent
++        self.channel = channel
++        self.runs: dict[str, _Run] = {}
++        # request id -> (task, run it works for)
++        self.requests: dict[int, tuple[asyncio.Task[None], str | None]] = {}
++        self.killed: set[int] = set()
++        self.uploads: dict[int, asyncio.Queue[bytes | None]] = {}
++        self._background: set[asyncio.Task[None]] = set()
++        self._handlers: dict[str, Callable[[Message], Awaitable[dict[str, Any]]]] = {
++            "tips": self._tips,
++            "source": self._source,
++            "prefetch": self._prefetch,
++            "eval": self._eval,
++            "build": self._build,
++        }
++
++    async def run(self) -> None:
++        config = self.agent.config
++        await self.channel.send(
++            {
++                "t": "hello",
++                "protocol": PROTOCOL_VERSION,
++                "name": config.name,
++                "eval_slots": config.eval_slots,
++            }
++        )
++        async with asyncio.timeout(WELCOME_TIMEOUT):
++            answer = await self.channel.receive()
++        if isinstance(answer, Data) or answer["t"] != "welcome":
++            reason = "" if isinstance(answer, Data) else answer.get("reason", "")
++            raise AgentRefusedError(reason or "no welcome")
++        logger.info(
++            "connected to the service",
++            extra={"host": config.server_host, "port": config.server_port},
++        )
++        # Checkouts of an earlier process that did not end cleanly.
++        await asyncio.to_thread(shutil.rmtree, self.agent.runs_dir, ignore_errors=True)
++        keepalive = asyncio.create_task(
++            self.channel.keepalive(config.heartbeat_interval, config.heartbeat_timeout)
++        )
++        receive = asyncio.create_task(self._receive())
++        try:
++            done, _ = await asyncio.wait(
++                {keepalive, receive}, return_when=asyncio.FIRST_COMPLETED
++            )
++            for task in done:
++                task.result()
++        finally:
++            for task in (keepalive, receive):
++                task.cancel()
++            await asyncio.gather(keepalive, receive, return_exceptions=True)
++
++    async def aclose(self) -> None:
++        """Stop everything this connection started."""
++        tasks = [task for task, _ in self.requests.values()] + list(self._background)
++        for task in tasks:
++            task.cancel()
++        await asyncio.gather(*tasks, return_exceptions=True)
++        for name in list(self.runs):
++            await self._drop_run(name)
++        await self.channel.close()
++
++    async def _receive(self) -> None:
++        while True:
++            frame = await self.channel.receive()
++            if isinstance(frame, Data):
++                upload = self.uploads.get(frame.stream)
++                if upload is not None:
++                    await upload.put(frame.chunk)
++                continue
++            kind = frame["t"]
++            if kind == "end":
++                upload = self.uploads.get(frame.get("stream", 0))
++                if upload is not None:
++                    await upload.put(None)
++            elif kind == "kill":
++                self._kill(frame.get("id", 0))
++            elif kind == "release":
++                self._spawn(self._release(str(frame.get("run"))))
++            elif kind in self._handlers and isinstance(frame.get("id"), int):
++                if isinstance(frame.get("stream"), int) and kind == "source":
++                    # Registered before the next frame is read: the
++                    # bundle follows at once.
++                    self.uploads[frame["stream"]] = asyncio.Queue(UPLOAD_QUEUE_CHUNKS)
++                run = frame.get("run")
++                task = asyncio.create_task(self._serve(frame))
++                self.requests[frame["id"]] = (
++                    task,
++                    run if isinstance(run, str) else None,
++                )
++
++    def _spawn(self, work: Awaitable[None]) -> None:
++        task = asyncio.ensure_future(work)
++        self._background.add(task)
++        task.add_done_callback(self._background.discard)
++
++    def _kill(self, request_id: int) -> None:
++        entry = self.requests.get(request_id)
++        if entry is not None:
++            self.killed.add(request_id)
++            entry[0].cancel()
++
++    async def _serve(self, message: Message) -> None:
++        request_id: int = message["id"]
++        reply: dict[str, Any]
++        try:
++            reply = {"ok": True, **await self._handlers[message["t"]](message)}
++        except asyncio.CancelledError:
++            if request_id not in self.killed:
++                raise
++            # Stopped by the service, which waits for this answer.
++            task = asyncio.current_task()
++            if task is not None:
++                task.uncancel()
++            reply = {"ok": False, "kind": "killed", "message": "stopped by the service"}
++        except RequestError as e:
++            reply = {"ok": False, "kind": e.kind, "message": str(e)}
++        except ConnectionLostError:
++            raise
++        except Exception as e:
++            logger.exception("request failed", extra={"request": message["t"]})
++            reply = {
++                "ok": False,
++                "kind": "internal",
++                "message": f"{type(e).__name__}: {e}",
++            }
++        finally:
++            self.requests.pop(request_id, None)
++            self.killed.discard(request_id)
++        # The receive loop notices a lost connection.
++        with contextlib.suppress(ConnectionLostError):
++            await self.channel.send({"t": "reply", "id": request_id, **reply})
++
++    def _run(self, message: Message) -> _Run:
++        run = self.runs.get(str(message.get("run")))
++        if run is None:
++            msg = f"unknown run {message.get('run')!r}"
++            raise RequestError(msg, kind="internal")
++        return run
++
++    async def _drop_run(self, name: str) -> None:
++        run = self.runs.pop(name, None)
++        if run is not None:
++            await self.agent.sources.remove_worktree(run.repo, run.directory)
++
++    async def _release(self, name: str) -> None:
++        """The run ended: stop what still works for it, then drop it."""
++        tasks = []
++        for request_id, (task, run) in self.requests.items():
++            if run == name:
++                self.killed.add(request_id)
++                task.cancel()
++                tasks.append(task)
++        await asyncio.gather(*tasks, return_exceptions=True)
++        await self._drop_run(name)
++
++    async def _tips(self, message: Message) -> dict[str, Any]:
++        return {"have": await self.agent.sources.tips(str(message.get("repo")))}
++
++    async def _receive_bundle(self, stream: int, repo: str, ref: str, rev: str) -> None:
++        upload = self.uploads[stream]
++        tmp = self.agent.config.state_dir / "tmp"
++        await asyncio.to_thread(tmp.mkdir, parents=True, exist_ok=True)
++        with tempfile.NamedTemporaryFile(dir=tmp, suffix=".bundle") as bundle:
++            while (chunk := await upload.get()) is not None:
++                await asyncio.to_thread(bundle.write, chunk)
++            await asyncio.to_thread(bundle.flush)
++            await self.agent.sources.import_bundle(repo, Path(bundle.name), ref, rev)
++
++    async def _source(self, message: Message) -> dict[str, Any]:
++        name, repo, rev = message.get("run"), message.get("repo"), message.get("rev")
++        ref, stream = message.get("ref"), message.get("stream")
++        try:
++            if (
++                not isinstance(name, str)
++                or _RUN_NAME.fullmatch(name) is None
++                or not isinstance(repo, str)
++                or not isinstance(rev, str)
++                or not is_object_name(rev)
++            ):
++                msg = "invalid source request"
++                raise RequestError(msg, kind="internal")
++            sources = self.agent.sources
++            async with sources.lock(repo):
++                if isinstance(stream, int):
++                    if not isinstance(ref, str) or _EXPORT_REF.fullmatch(ref) is None:
++                        msg = "invalid bundle ref"
++                        raise RequestError(msg, kind="internal")
++                    await self._receive_bundle(stream, repo, ref, rev)
++                if not await sources.has_commit(repo, rev):
++                    msg = f"commit {rev} did not arrive"
++                    raise RequestError(msg, kind="source")
++                directory = self.agent.runs_dir / name
++                await asyncio.to_thread(directory.mkdir, parents=True)
++                run = _Run(repo, directory)
++                await sources.add_worktree(repo, rev, run.worktree)
++                self.runs[name] = run
++        except SourceError as e:
++            raise RequestError(str(e), kind="source") from None
++        finally:
++            if isinstance(stream, int):
++                self.uploads.pop(stream, None)
++        return {}
++
++    @staticmethod
++    @contextlib.contextmanager
++    def _netrc(content: object) -> Iterator[Path | None]:
++        if not isinstance(content, str):
++            yield None
++            return
++        with netrc_file(content) as path:
++            yield path
++
++    async def _prefetch(self, message: Message) -> dict[str, Any]:
++        run = self._run(message)
++        branch_config = BranchConfig.model_validate(message.get("branch_config"))
++        with self._netrc(message.get("netrc")) as netrc:
++            try:
++                await prefetch_flake_inputs(
++                    run.worktree,
++                    branch_config,
++                    run.gcroots,
++                    credentials=FetchCredentials(netrc_file=netrc) if netrc else None,
++                    cache_dir=self.agent.config.state_dir / "cache" / "nix",
++                )
++            except PrefetchError as e:
++                raise RequestError(str(e), kind="prefetch") from None
++        return {}
++
++    async def _send_jobs(self, request_id: int, jobs: list[NixEvalJob]) -> None:
++        frame: list[dict[str, Any]] = []
++        size = 0
++        for job in jobs:
++            dumped = job.model_dump(mode="json")
++            # Close to the encoded size, and cheap.
++            job_size = len(str(dumped))
++            if frame and size + job_size > JOBS_FRAME_BYTES:
++                await self.channel.send({"t": "jobs", "id": request_id, "jobs": frame})
++                frame, size = [], 0
++            frame.append(dumped)
++            size += job_size
++        if frame:
++            await self.channel.send({"t": "jobs", "id": request_id, "jobs": frame})
++
++    async def _eval(self, message: Message) -> dict[str, Any]:
++        run = self._run(message)
++        config = self.agent.config
++        request_id: int = message["id"]
++        branch_config = BranchConfig.model_validate(message.get("branch_config"))
++        requested: dict[str, Any] = message.get("settings") or {}
++        workers = configured_eval_workers(
++            calculate_eval_workers(),
++            config.eval_worker_count,
++            config.eval_max_memory_size,
++        )
++
++        sent: set[str] = set()
++
++        async def on_jobs(jobs: list[NixEvalJob]) -> None:
++            sent.update(job.attr for job in jobs)
++            await self._send_jobs(request_id, jobs)
++
++        async def on_stderr_line(line: str) -> None:
++            await self.channel.send({"t": "stderr", "id": request_id, "line": line})
++
++        with self._netrc(message.get("netrc")) as netrc:
++            settings = EvalSettings(
++                gc_roots_dir=run.gcroots,
++                command=config.eval_command,
++                extra_rw_paths=config.eval_writable_paths,
++                timeout=float(requested.get("timeout", 60 * 60)),
++                worker_count=workers.count,
++                max_memory_size_mib=workers.max_memory_mib,
++                cgroup_limit_mib=workers.cgroup_limit_mib,
++                show_trace=bool(requested.get("show_trace", False)),
++                netrc_file=netrc,
++                # The worktree's .git points into the clone.
++                extra_ro_paths=[self.agent.sources.clone_path(run.repo)],
++                extra_args=[str(arg) for arg in requested.get("extra_args", [])],
++                eval_systems=[str(s) for s in requested.get("eval_systems", [])],
++                legacy_attr_prefix=bool(requested.get("legacy_attr_prefix", False)),
++                build_store_url=requested.get("build_store_url"),
++                build_store_credential_env=str(
++                    requested.get("build_store_credential_env", "NIX_GRPC_TOKEN_FILE")
++                ),
++            )
++            try:
++                result = await self.agent.eval_runner.run(
++                    run.worktree,
++                    branch_config,
++                    settings,
++                    on_jobs=on_jobs,
++                    on_stderr_line=on_stderr_line,
++                )
++            except EvalOOMError as e:
++                raise RequestError(str(e), kind="oom") from None
++            except EvalError as e:
++                raise RequestError(str(e), kind="eval") from None
++        # What the runner did not report while it ran.
++        await self._send_jobs(
++            request_id, [job for job in result.jobs if job.attr not in sent]
++        )
++        return {"duration_ms": result.duration_ms}
++
++    async def _build(self, message: Message) -> dict[str, Any]:
++        run = self._run(message)
++        stream = message.get("stream")
++        if not isinstance(stream, int):
++            msg = "build request without an output stream"
++            raise RequestError(msg, kind="internal")
++        job = NixEvalJobSuccess.model_validate(message.get("job"))
++        requested: dict[str, Any] = message.get("settings") or {}
++        settings = BuildSettings(
++            log_dir=run.directory,
++            max_silent_time=int(requested.get("max_silent_time", 60 * 20)),
++            show_trace=bool(requested.get("show_trace", False)),
++            extra_args=[str(arg) for arg in requested.get("extra_args", [])],
++        )
++        store_url = message.get("store_url")
++        store = BuildStoreConfig(url=store_url) if isinstance(store_url, str) else None
++        out_link = run.worktree / f"result-{safe_attr_filename(job.attr)}"
++        group = await ProcessGroup.start(
++            build_nix_command(job, settings, out_link, store),
++            cwd=run.worktree,
++            stdout=asyncio.subprocess.PIPE,
++            stderr=asyncio.subprocess.STDOUT,
++            limit=STREAM_LIMIT,
++        )
++        assert group.proc.stdout is not None  # noqa: S101
++        try:
++            while chunk := await group.proc.stdout.read(DATA_CHUNK_SIZE):
++                await self.channel.send_data(stream, chunk)
++            return {"returncode": await group.proc.wait()}
++        finally:
++            await group.reap()
++
++
++def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
++    parser = argparse.ArgumentParser(
++        prog="nixbot-agent",
++        description="nixbot agent: evaluates and builds for a nixbot service",
++    )
++    parser.add_argument(
++        "--config",
++        type=Path,
++        required=True,
++        help="path to the configuration file (JSON)",
++    )
++    parser.add_argument(
++        "--log-level",
++        default="info",
++        choices=["debug", "info", "warning", "error"],
++    )
++    parser.add_argument(
++        "--log-format",
++        default="json",
++        choices=["json", "text"],
++    )
++    return parser.parse_args(argv)
++
++
++async def run(config: AgentConfig) -> None:
++    """Run the agent until a termination signal arrives."""
++    task = asyncio.current_task()
++    assert task is not None  # noqa: S101
++    loop = asyncio.get_running_loop()
++    for sig in (signal.SIGINT, signal.SIGTERM):
++        loop.add_signal_handler(sig, task.cancel)
++    logger.info(
++        "nixbot agent starting",
++        extra={"agent": config.name, "state_dir": str(config.state_dir)},
++    )
++    with contextlib.suppress(asyncio.CancelledError):
++        await Agent(config).run()
++    logger.info("nixbot agent shutting down")
++
++
++def main(argv: list[str] | None = None) -> None:
++    args = parse_args(argv)
++    setup_logging(args.log_level, json_format=args.log_format == "json")
++    asyncio.run(run(AgentConfig.load(args.config)))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/nixbot/nixbot/agents/pool.py b/nixbot/nixbot/agents/pool.py
+new file mode 100644
+index 0000000..a86d2dc
+--- /dev/null
++++ b/nixbot/nixbot/agents/pool.py
+@@ -0,0 +1,575 @@
++"""Service side of the agents: connections, placement and run leases.
++
++An agent connects and says how many evaluations it runs at once. A run
++waits here until an agent has a free evaluation slot, then holds a
++lease on that agent until it ends: evaluation and build clients of one
++run need the same Nix store.
++
++A lost connection ends every lease of that agent with AgentLostError.
++The caller starts the run again and gets another agent.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import contextlib
++import fnmatch
++import itertools
++import logging
++import signal
++import ssl
++from dataclasses import dataclass, field
++from typing import TYPE_CHECKING, Any
++
++from nixbot.executor import STREAM_LIMIT
++from nixbot.flake_prefetch import PrefetchError
++from nixbot.models import NixEvalJob, NixEvalJobModel
++from nixbot.nix_eval import EvalError, EvalOOMError, EvalResult
++
++from .source import export_bundle, head_rev
++from .wire import (
++    PROTOCOL_VERSION,
++    Channel,
++    ConnectionLostError,
++    Data,
++    Message,
++)
++
++if TYPE_CHECKING:
++    from collections.abc import AsyncIterator
++    from pathlib import Path
++
++    from nixbot.config import AgentsConfig, AgentsTlsConfig
++    from nixbot.nix_eval import EvalSettings, JobBatchCallback, StderrLineCallback
++    from nixbot.repo_config import BranchConfig
++
++logger = logging.getLogger(__name__)
++
++HELLO_TIMEOUT = 30
++# The agent enforces the evaluation timeout itself. This margin only
++# covers an agent that answers pings but never finishes.
++EVAL_TIMEOUT_MARGIN = 120
++
++
++class AgentLostError(Exception):
++    """The agent of a run is gone. The run can start again on another
++    agent; what it built so far is in the build store."""
++
++
++class AgentCallError(Exception):
++    """The agent could not do what the service asked."""
++
++    def __init__(self, kind: str, message: str) -> None:
++        super().__init__(message)
++        self.kind = kind
++
++
++class Call:
++    """One request to an agent: messages while it runs, then a reply."""
++
++    def __init__(self, agent: str) -> None:
++        self.agent = agent
++        # None: the connection is lost.
++        self.inbox: asyncio.Queue[Message | None] = asyncio.Queue()
++        self.reply: Message | None = None
++
++    async def events(self) -> AsyncIterator[Message]:
++        """Messages of the request until its reply arrives."""
++        while True:
++            message = await self.inbox.get()
++            if message is None:
++                raise AgentLostError(self.agent)
++            if message["t"] == "reply":
++                self.reply = message
++                if not message.get("ok"):
++                    raise AgentCallError(
++                        str(message.get("kind", "internal")),
++                        f"agent {self.agent}: {message.get('message', '')}",
++                    )
++                return
++            yield message
++
++    async def result(self) -> Message:
++        async for _ in self.events():
++            pass
++        assert self.reply is not None  # noqa: S101
++        return self.reply
++
++
++class AgentConnection:
++    def __init__(self, channel: Channel, name: str, eval_slots: int) -> None:
++        self.channel = channel
++        self.name = name
++        self.eval_slots = eval_slots
++        self.evals = 0
++        self.leases: set[RunLease] = set()
++        self.lost = False
++        self._ids = itertools.count(1)
++        self._calls: dict[int, Call] = {}
++        self._streams: dict[int, asyncio.StreamReader] = {}
++        self._background: set[asyncio.Task[None]] = set()
++
++    def _mark_lost(self) -> None:
++        if self.lost:
++            return
++        self.lost = True
++        for call in self._calls.values():
++            call.inbox.put_nowait(None)
++        for reader in self._streams.values():
++            reader.feed_eof()
++        self._streams.clear()
++
++    async def send(self, message: Message) -> None:
++        if self.lost:
++            raise AgentLostError(self.name)
++        try:
++            await self.channel.send(message)
++        except ConnectionLostError as e:
++            self._mark_lost()
++            raise AgentLostError(self.name) from e
++
++    async def send_data(self, stream: int, data: bytes) -> None:
++        if self.lost:
++            raise AgentLostError(self.name)
++        try:
++            await self.channel.send_data(stream, data)
++        except ConnectionLostError as e:
++            self._mark_lost()
++            raise AgentLostError(self.name) from e
++
++    def send_soon(self, message: Message) -> None:
++        """Send without waiting. For cleanup on paths that must not block."""
++
++        async def send() -> None:
++            with contextlib.suppress(AgentLostError):
++                await self.send(message)
++
++        task = asyncio.create_task(send())
++        self._background.add(task)
++        task.add_done_callback(self._background.discard)
++
++    def new_stream(self) -> int:
++        return next(self._ids)
++
++    def open_stream(self) -> tuple[int, asyncio.StreamReader]:
++        """A stream the agent writes to."""
++        stream = self.new_stream()
++        reader = asyncio.StreamReader(limit=STREAM_LIMIT)
++        if self.lost:
++            reader.feed_eof()
++        else:
++            self._streams[stream] = reader
++        return stream, reader
++
++    def close_stream(self, stream: int) -> None:
++        reader = self._streams.pop(stream, None)
++        if reader is not None:
++            reader.feed_eof()
++
++    @contextlib.asynccontextmanager
++    async def call(self, message: Message) -> AsyncIterator[Call]:
++        request_id = next(self._ids)
++        call = Call(self.name)
++        self._calls[request_id] = call
++        try:
++            await self.send({**message, "id": request_id})
++            yield call
++        finally:
++            del self._calls[request_id]
++            if call.reply is None and not self.lost:
++                # Left before the agent answered: stop the work there.
++                self.send_soon({"t": "kill", "id": request_id})
++
++    async def run(self, heartbeat_interval: float, heartbeat_timeout: float) -> None:
++        """Route incoming frames until the connection is lost."""
++        keepalive = asyncio.create_task(
++            self.channel.keepalive(heartbeat_interval, heartbeat_timeout)
++        )
++        receive = asyncio.create_task(self._receive())
++        try:
++            done, _ = await asyncio.wait(
++                {keepalive, receive}, return_when=asyncio.FIRST_COMPLETED
++            )
++            for task in done:
++                error = task.exception()
++                if error is not None:
++                    logger.warning(
++                        "agent connection lost",
++                        extra={"agent": self.name, "reason": str(error)},
++                    )
++        finally:
++            self._mark_lost()
++            for task in (keepalive, receive):
++                task.cancel()
++            await asyncio.gather(keepalive, receive, return_exceptions=True)
++            await self.channel.close()
++
++    async def _receive(self) -> None:
++        while True:
++            frame = await self.channel.receive()
++            if isinstance(frame, Data):
++                reader = self._streams.get(frame.stream)
++                if reader is not None:
++                    reader.feed_data(frame.chunk)
++                continue
++            call = self._calls.get(frame.get("id", 0))
++            if call is not None:
++                call.inbox.put_nowait(frame)
++
++
++class RemoteProcess:
++    """A `nix build` on an agent, with the parts of
++    asyncio.subprocess.Process that the build executor uses."""
++
++    def __init__(self, conn: AgentConnection, message: Message) -> None:
++        self._conn = conn
++        self._stream, self.stdout = conn.open_stream()
++        self.returncode: int | None = None
++        self._exit: asyncio.Future[int] = asyncio.get_running_loop().create_future()
++        # A caller that stops waiting must not leave a warning behind.
++        self._exit.add_done_callback(lambda f: f.cancelled() or f.exception())
++        self._task = asyncio.create_task(self._run({**message, "stream": self._stream}))
++
++    async def _run(self, message: Message) -> None:
++        try:
++            async with self._conn.call(message) as call:
++                reply = await call.result()
++            self.returncode = int(reply["returncode"])
++        except AgentCallError as e:
++            if e.kind != "killed":
++                self._exit.set_exception(e)
++                return
++            self.returncode = -signal.SIGKILL
++        except AgentLostError as e:
++            self._exit.set_exception(e)
++            return
++        except asyncio.CancelledError:
++            # kill(): leaving the call told the agent to stop.
++            self.returncode = -signal.SIGKILL
++            self._exit.set_result(self.returncode)
++            raise
++        finally:
++            self._conn.close_stream(self._stream)
++        self._exit.set_result(self.returncode)
++
++    async def wait(self) -> int:
++        """Exit code of the process. Raises AgentLostError when the
++        agent is gone: the process has no outcome then."""
++        return await asyncio.shield(self._exit)
++
++    async def kill(self) -> None:
++        self._task.cancel()
++        await asyncio.wait({self._task})
++
++
++@dataclass
++class RemoteProcessGroup:
++    """Counterpart of nixbot_effects.proc.ProcessGroup for an agent."""
++
++    proc: RemoteProcess
++
++    async def reap(self) -> None:
++        await self.proc.kill()
++
++
++@dataclass(eq=False)
++class RunLease:
++    """One run on one agent."""
++
++    build_id: int
++    run: str
++    conn: AgentConnection
++
++    async def sync_source(
++        self, repo: str, clone_path: Path, worktree_path: Path
++    ) -> None:
++        """Give the agent a checkout of the worktree's commit."""
++        rev = await head_rev(worktree_path)
++        async with self.conn.call({"t": "tips", "repo": repo}) as call:
++            have = (await call.result()).get("have", [])
++        async with export_bundle(clone_path, rev, have, self.run) as bundle:
++            ref, stream = None, None
++            if bundle is not None:
++                ref, stream = bundle[0], self.conn.new_stream()
++            request = {
++                "t": "source",
++                "run": self.run,
++                "repo": repo,
++                "rev": rev,
++                "ref": ref,
++                "stream": stream,
++            }
++            async with self.conn.call(request) as call:
++                if bundle is not None and stream is not None:
++                    async for chunk in bundle[1]:
++                        await self.conn.send_data(stream, chunk)
++                    await self.conn.send({"t": "end", "stream": stream})
++                await call.result()
++
++    async def prefetch(self, branch_config: BranchConfig, netrc: str | None) -> None:
++        request = {
++            "t": "prefetch",
++            "run": self.run,
++            "branch_config": branch_config.model_dump(mode="json"),
++            "netrc": netrc,
++        }
++        try:
++            async with self.conn.call(request) as call:
++                await call.result()
++        except AgentCallError as e:
++            if e.kind == "prefetch":
++                raise PrefetchError(str(e)) from None
++            raise
++
++    async def evaluate(
++        self,
++        branch_config: BranchConfig,
++        settings: EvalSettings,
++        on_jobs: JobBatchCallback | None = None,
++        on_stderr_line: StderrLineCallback | None = None,
++    ) -> EvalResult:
++        netrc = None
++        if settings.netrc_file is not None:
++            netrc = await asyncio.to_thread(settings.netrc_file.read_text)
++        request = {
++            "t": "eval",
++            "run": self.run,
++            "branch_config": branch_config.model_dump(mode="json"),
++            "netrc": netrc,
++            "settings": {
++                "timeout": settings.timeout,
++                "show_trace": settings.show_trace,
++                "extra_args": settings.extra_args,
++                "eval_systems": settings.eval_systems,
++                "legacy_attr_prefix": settings.legacy_attr_prefix,
++                "build_store_url": settings.build_store_url,
++                "build_store_credential_env": settings.build_store_credential_env,
++            },
++        }
++        jobs: list[NixEvalJob] = []
++        try:
++            async with (
++                asyncio.timeout(settings.timeout + EVAL_TIMEOUT_MARGIN),
++                self.conn.call(request) as call,
++            ):
++                async for message in call.events():
++                    if message["t"] == "jobs":
++                        batch = [
++                            NixEvalJobModel.validate_python(job)
++                            for job in message["jobs"]
++                        ]
++                        jobs += batch
++                        if on_jobs is not None:
++                            await on_jobs(batch)
++                    elif message["t"] == "stderr" and on_stderr_line is not None:
++                        await on_stderr_line(str(message["line"]))
++                reply = call.reply or {}
++        except TimeoutError:
++            msg = f"evaluation timed out after {settings.timeout:.0f} seconds"
++            raise EvalError(msg) from None
++        except AgentCallError as e:
++            if e.kind == "oom":
++                raise EvalOOMError(str(e)) from None
++            if e.kind == "eval":
++                raise EvalError(str(e)) from None
++            raise
++        return EvalResult(jobs=jobs, duration_ms=int(reply.get("duration_ms", 0)))
++
++    def start_build(self, request: dict[str, Any]) -> RemoteProcessGroup:
++        message = {"t": "build", "run": self.run, **request}
++        return RemoteProcessGroup(RemoteProcess(self.conn, message))
++
++
++@dataclass(frozen=True)
++class AgentInfo:
++    name: str
++    eval_slots: int
++    evals: int
++    runs: int
++
++
++def server_ssl_context(tls: AgentsTlsConfig) -> ssl.SSLContext:
++    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
++    context.minimum_version = ssl.TLSVersion.TLSv1_3
++    context.load_cert_chain(tls.cert_file, tls.key_file)
++    context.load_verify_locations(tls.client_ca_file)
++    # Every agent proves that it holds a certificate of the CA.
++    context.verify_mode = ssl.CERT_REQUIRED
++    return context
++
++
++@dataclass
++class AgentPool:
++    config: AgentsConfig
++    _agents: dict[str, AgentConnection] = field(default_factory=dict)
++    _leases: dict[int, RunLease] = field(default_factory=dict)
++    _changed: asyncio.Condition = field(default_factory=asyncio.Condition)
++    _runs: itertools.count[int] = field(default_factory=itertools.count)
++    # Set once the listener is bound.
++    port: int | None = None
++    # Runs that wait for an agent with a free evaluation slot.
++    waiting: int = 0
++
++    def agents(self) -> list[AgentInfo]:
++        return [
++            AgentInfo(conn.name, conn.eval_slots, conn.evals, len(conn.leases))
++            for conn in self._agents.values()
++        ]
++
++    async def serve(self) -> None:
++        """Accept agents until cancelled."""
++        tls = self.config.tls
++        context = server_ssl_context(tls) if tls is not None else None
++        server = await asyncio.start_server(
++            self._accept, self.config.host, self.config.port, ssl=context
++        )
++        self.port = server.sockets[0].getsockname()[1]
++        logger.info(
++            "listening for agents",
++            extra={"host": self.config.host, "port": self.port},
++        )
++        async with server:
++            reload = asyncio.create_task(self._reload_certificate(context))
++            try:
++                await server.serve_forever()
++            finally:
++                reload.cancel()
++                for conn in list(self._agents.values()):
++                    await conn.channel.close()
++
++    async def _reload_certificate(self, context: ssl.SSLContext | None) -> None:
++        """Certificates are replaced on disk before they expire. New
++        connections use what is there."""
++        tls = self.config.tls
++        if context is None or tls is None:
++            return
++        while True:
++            await asyncio.sleep(self.config.certificate_reload_interval)
++            try:
++                context.load_cert_chain(tls.cert_file, tls.key_file)
++            except (OSError, ssl.SSLError):
++                logger.exception("failed to load the agent listener certificate")
++
++    def _refusal(self, hello: Message, peer_name: str | None) -> str | None:
++        if hello.get("t") != "hello" or hello.get("protocol") != PROTOCOL_VERSION:
++            return f"this service speaks agent protocol {PROTOCOL_VERSION}"
++        name, eval_slots = hello.get("name"), hello.get("eval_slots")
++        if not isinstance(name, str) or not name:
++            return "the agent has no name"
++        if not isinstance(eval_slots, int) or eval_slots < 1:
++            return "the agent offers no evaluation slot"
++        patterns = self.config.client_names
++        if patterns and not any(
++            fnmatch.fnmatchcase(peer_name or "", pattern) for pattern in patterns
++        ):
++            return f"certificate name {peer_name!r} is not an agent"
++        return None
++
++    async def _handshake(self, channel: Channel) -> AgentConnection | None:
++        try:
++            async with asyncio.timeout(HELLO_TIMEOUT):
++                hello = await channel.receive()
++                if isinstance(hello, Data):
++                    return None
++                refusal = self._refusal(hello, channel.peer_name)
++                if refusal is not None:
++                    logger.warning("agent refused", extra={"reason": refusal})
++                    await channel.send({"t": "refused", "reason": refusal})
++                    return None
++                await channel.send({"t": "welcome"})
++        except (ConnectionLostError, TimeoutError):
++            return None
++        return AgentConnection(channel, hello["name"], hello["eval_slots"])
++
++    async def _accept(
++        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
++    ) -> None:
++        channel = Channel(reader, writer)
++        conn = await self._handshake(channel)
++        if conn is None:
++            await channel.close()
++            return
++        await self._serve_agent(conn)
++
++    async def _serve_agent(self, conn: AgentConnection) -> None:
++        async with self._changed:
++            previous = self._agents.get(conn.name)
++            self._agents[conn.name] = conn
++            self._changed.notify_all()
++        if previous is not None:
++            # The agent came back before we noticed that it was gone.
++            await previous.channel.close()
++        logger.info(
++            "agent connected",
++            extra={"agent": conn.name, "eval_slots": conn.eval_slots},
++        )
++        try:
++            await conn.run(
++                self.config.heartbeat_interval, self.config.heartbeat_timeout
++            )
++        finally:
++            async with self._changed:
++                if self._agents.get(conn.name) is conn:
++                    del self._agents[conn.name]
++                self._changed.notify_all()
++            logger.info("agent disconnected", extra={"agent": conn.name})
++
++    async def _acquire(self) -> AgentConnection:
++        """An agent with a free evaluation slot; the one with the
++        fewest runs. Waits until there is one."""
++        async with self._changed:
++            self.waiting += 1
++            try:
++                while True:
++                    free = [
++                        conn
++                        for conn in self._agents.values()
++                        if not conn.lost and conn.evals < conn.eval_slots
++                    ]
++                    if free:
++                        conn = min(free, key=lambda c: (len(c.leases), c.evals, c.name))
++                        conn.evals += 1
++                        return conn
++                    await self._changed.wait()
++            finally:
++                self.waiting -= 1
++
++    @contextlib.asynccontextmanager
++    async def eval_slot(
++        self, build_id: int, repo: str, clone_path: Path, worktree_path: Path
++    ) -> AsyncIterator[RunLease]:
++        """Lease an agent for the run and hold one of its evaluation
++        slots. The lease outlives the slot: release() ends it."""
++        conn = await self._acquire()
++        try:
++            lease = RunLease(build_id, f"{build_id}-{next(self._runs)}", conn)
++            conn.leases.add(lease)
++            self._leases[build_id] = lease
++            logger.info(
++                "run leased to agent",
++                extra={"build_id": build_id, "agent": conn.name},
++            )
++            await lease.sync_source(repo, clone_path, worktree_path)
++            yield lease
++        finally:
++            async with self._changed:
++                conn.evals -= 1
++                self._changed.notify_all()
++
++    def lease(self, build_id: int | None) -> RunLease:
++        lease = self._leases.get(build_id) if build_id is not None else None
++        if lease is None:
++            msg = f"build {build_id} has no agent"
++            raise RuntimeError(msg)
++        if lease.conn.lost:
++            raise AgentLostError(lease.conn.name)
++        return lease
++
++    def release(self, build_id: int) -> None:
++        """End the lease of a run. The agent drops its checkout."""
++        lease = self._leases.pop(build_id, None)
++        if lease is None:
++            return
++        lease.conn.leases.discard(lease)
++        if not lease.conn.lost:
++            lease.conn.send_soon({"t": "release", "run": lease.run})
+diff --git a/nixbot/nixbot/agents/remote.py b/nixbot/nixbot/agents/remote.py
+new file mode 100644
+index 0000000..bb7cbb6
+--- /dev/null
++++ b/nixbot/nixbot/agents/remote.py
+@@ -0,0 +1,80 @@
++"""The orchestrator's evaluator and build executor on top of a lease.
++
++Both keep the behavior of their local counterparts. The evaluation
++runs in the agent's EvalRunner and reports jobs and warnings as they
++appear. A build is a `nix build` on the agent whose output arrives as
++a byte stream, so queueing, retries, timeouts and log capture stay in
++NixBuildExecutor.
++"""
++
++from __future__ import annotations
++
++from typing import TYPE_CHECKING
++
++from nixbot.executor import NixBuildExecutor
++
++if TYPE_CHECKING:
++    from pathlib import Path
++
++    from nixbot.config import BuildStoreConfig
++    from nixbot.executor import BuildProcessGroup, BuildSettings, FairScheduler
++    from nixbot.models import NixEvalJobSuccess
++    from nixbot.nix_eval import (
++        EvalResult,
++        EvalSettings,
++        JobBatchCallback,
++        StderrLineCallback,
++    )
++    from nixbot.repo_config import BranchConfig
++
++    from .pool import AgentPool
++
++
++class RemoteEvalRunner:
++    """Evaluates on the agent that holds the build's lease."""
++
++    def __init__(self, pool: AgentPool) -> None:
++        self.pool = pool
++
++    async def run(
++        self,
++        worktree_path: Path,  # noqa: ARG002
++        branch_config: BranchConfig,
++        settings: EvalSettings,
++        on_jobs: JobBatchCallback | None = None,
++        on_stderr_line: StderrLineCallback | None = None,
++    ) -> EvalResult:
++        lease = self.pool.lease(settings.build_id)
++        return await lease.evaluate(branch_config, settings, on_jobs, on_stderr_line)
++
++
++class RemoteBuildExecutor(NixBuildExecutor):
++    """Starts `nix build` on the agent that evaluated the build: only
++    that agent has the derivation in its store."""
++
++    def __init__(
++        self, queue: FairScheduler, settings: BuildSettings, pool: AgentPool
++    ) -> None:
++        super().__init__(queue, settings)
++        self.pool = pool
++
++    async def _start(
++        self,
++        build_key: object,
++        job: NixEvalJobSuccess,
++        cwd: Path,  # noqa: ARG002
++        env: dict[str, str] | None,  # noqa: ARG002
++        store: BuildStoreConfig | None,
++    ) -> BuildProcessGroup:
++        build_id = build_key if isinstance(build_key, int) else None
++        return self.pool.lease(build_id).start_build(
++            {
++                "job": job.model_dump(mode="json"),
++                "store_url": store.url if store is not None else None,
++                "settings": {
++                    "max_silent_time": self.settings.max_silent_time,
++                    "show_trace": self.settings.show_trace,
++                    "extra_args": self.settings.extra_args,
++                },
++            }
++        )
+diff --git a/nixbot/nixbot/agents/source.py b/nixbot/nixbot/agents/source.py
+new file mode 100644
+index 0000000..965a052
+--- /dev/null
++++ b/nixbot/nixbot/agents/source.py
+@@ -0,0 +1,215 @@
++"""How the commit of a run gets to the agent.
++
++The service already holds the exact commit it wants evaluated: for a
++pull request this is a merge commit that exists nowhere else. It sends
++that commit as a git bundle, so the agent needs no forge credentials
++and evaluates the same revision the service recorded.
++
++The agent keeps one bare clone for each repository and tells the
++service which commits it has. The bundle then only holds what is new.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import contextlib
++import hashlib
++import os
++import re
++import shutil
++import signal
++from typing import TYPE_CHECKING
++
++if TYPE_CHECKING:
++    from collections.abc import AsyncIterator
++    from pathlib import Path
++
++# Tips the agent keeps for each repository. They only bound how much
++# history a later bundle can leave out.
++KEPT_TIPS = 64
++BUNDLE_CHUNK_SIZE = 64 * 1024
++
++_OBJECT_NAME = re.compile(r"[0-9a-f]{40,64}")
++_TIPS = "refs/nixbot/tips"
++_EXPORTS = "refs/nixbot/export"
++
++
++class SourceError(Exception):
++    """A git command for the transfer of a commit failed."""
++
++
++def is_object_name(value: object) -> bool:
++    return isinstance(value, str) and _OBJECT_NAME.fullmatch(value) is not None
++
++
++async def _git(
++    repository: Path, *args: str, stdin: bytes | None = None, check: bool = True
++) -> tuple[int, bytes]:
++    proc = await asyncio.create_subprocess_exec(
++        "git",
++        *args,
++        cwd=repository,
++        stdin=asyncio.subprocess.PIPE if stdin is not None else None,
++        stdout=asyncio.subprocess.PIPE,
++        stderr=asyncio.subprocess.PIPE,
++        start_new_session=True,
++    )
++    try:
++        stdout, stderr = await proc.communicate(stdin)
++    except BaseException:
++        with contextlib.suppress(ProcessLookupError, OSError):
++            os.killpg(proc.pid, signal.SIGKILL)
++        await proc.wait()
++        raise
++    if check and proc.returncode != 0:
++        detail = stderr.decode(errors="replace").strip()
++        msg = f"git {args[0]} failed with exit code {proc.returncode}: {detail}"
++        raise SourceError(msg)
++    return proc.returncode or 0, stdout
++
++
++async def head_rev(worktree_path: Path) -> str:
++    _, stdout = await _git(worktree_path, "rev-parse", "HEAD")
++    return stdout.decode().strip()
++
++
++async def _known_commits(clone_path: Path, candidates: list[str]) -> list[str]:
++    """The candidates that are commits in this clone."""
++    names = [name for name in candidates if is_object_name(name)]
++    if not names:
++        return []
++    _, stdout = await _git(
++        clone_path,
++        "cat-file",
++        "--batch-check=%(objectname) %(objecttype)",
++        stdin="".join(f"{name}\n" for name in names).encode(),
++    )
++    known = []
++    for line in stdout.decode().splitlines():
++        name, _, kind = line.partition(" ")
++        if kind == "commit":
++            known.append(name)
++    return known
++
++
++@contextlib.asynccontextmanager
++async def export_bundle(
++    clone_path: Path, rev: str, have: list[str], export_name: str
++) -> AsyncIterator[tuple[str, AsyncIterator[bytes]] | None]:
++    """A git bundle with `rev` and what leads to it, without the
++    commits in `have`. Yields the name of the ref inside the bundle and
++    the bundle bytes, or None when `have` already contains `rev`."""
++    known = await _known_commits(clone_path, have)
++    _, count = await _git(clone_path, "rev-list", "--count", rev, "--not", *known)
++    if int(count) == 0:
++        yield None
++        return
++    ref = f"{_EXPORTS}/{export_name}"
++    await _git(clone_path, "update-ref", ref, rev)
++    proc = await asyncio.create_subprocess_exec(
++        "git",
++        "bundle",
++        "create",
++        "-",
++        ref,
++        "--not",
++        *known,
++        cwd=clone_path,
++        stdout=asyncio.subprocess.PIPE,
++        stderr=asyncio.subprocess.PIPE,
++        start_new_session=True,
++    )
++    assert proc.stdout is not None  # noqa: S101
++    assert proc.stderr is not None  # noqa: S101
++    stderr_task = asyncio.create_task(proc.stderr.read())
++
++    async def chunks() -> AsyncIterator[bytes]:
++        assert proc.stdout is not None  # noqa: S101
++        while chunk := await proc.stdout.read(BUNDLE_CHUNK_SIZE):
++            yield chunk
++        if await proc.wait() != 0:
++            detail = (await stderr_task).decode(errors="replace").strip()
++            msg = f"git bundle failed with exit code {proc.returncode}: {detail}"
++            raise SourceError(msg)
++
++    try:
++        yield ref, chunks()
++    finally:
++        if proc.returncode is None:
++            with contextlib.suppress(ProcessLookupError, OSError):
++                os.killpg(proc.pid, signal.SIGKILL)
++            await proc.wait()
++        stderr_task.cancel()
++        with contextlib.suppress(asyncio.CancelledError):
++            await stderr_task
++        await _git(clone_path, "update-ref", "-d", ref, check=False)
++
++
++class SourceCache:
++    """The agent's clones: one bare repository for each project."""
++
++    def __init__(self, root: Path) -> None:
++        self.root = root
++        self._locks: dict[str, asyncio.Lock] = {}
++
++    def clone_path(self, repo: str) -> Path:
++        # The key comes from the service and holds slashes.
++        return self.root / hashlib.sha256(repo.encode()).hexdigest()[:32] / "clone.git"
++
++    def lock(self, repo: str) -> asyncio.Lock:
++        return self._locks.setdefault(repo, asyncio.Lock())
++
++    async def tips(self, repo: str) -> list[str]:
++        clone = self.clone_path(repo)
++        if not clone.exists():
++            return []
++        _, stdout = await _git(
++            clone, "for-each-ref", "--format=%(objectname)", _TIPS, check=False
++        )
++        return stdout.decode().split()
++
++    async def import_bundle(self, repo: str, bundle: Path, ref: str, rev: str) -> None:
++        clone = self.clone_path(repo)
++        if not clone.exists():
++            clone.mkdir(parents=True)
++            await _git(clone, "init", "--quiet", "--bare", ".")
++        await _git(
++            clone, "fetch", "--quiet", "--no-tags", str(bundle), f"+{ref}:{_TIPS}/{rev}"
++        )
++        await self._drop_old_tips(clone)
++
++    async def _drop_old_tips(self, clone: Path) -> None:
++        _, stdout = await _git(
++            clone,
++            "for-each-ref",
++            "--sort=-committerdate",
++            "--format=%(refname)",
++            _TIPS,
++        )
++        for ref in stdout.decode().split()[KEPT_TIPS:]:
++            await _git(clone, "update-ref", "-d", ref, check=False)
++
++    async def has_commit(self, repo: str, rev: str) -> bool:
++        clone = self.clone_path(repo)
++        if not clone.exists():
++            return False
++        code, _ = await _git(clone, "cat-file", "-e", f"{rev}^{{commit}}", check=False)
++        return code == 0
++
++    async def add_worktree(self, repo: str, rev: str, path: Path) -> None:
++        await _git(
++            self.clone_path(repo),
++            "worktree",
++            "add",
++            "--quiet",
++            "--force",
++            "--detach",
++            str(path),
++            rev,
++        )
++
++    async def remove_worktree(self, repo: str, path: Path) -> None:
++        clone = self.clone_path(repo)
++        await asyncio.to_thread(shutil.rmtree, path, ignore_errors=True)
++        if clone.exists():
++            await _git(clone, "worktree", "prune", check=False)
+diff --git a/nixbot/nixbot/agents/wire.py b/nixbot/nixbot/agents/wire.py
+new file mode 100644
+index 0000000..d0bd476
+--- /dev/null
++++ b/nixbot/nixbot/agents/wire.py
+@@ -0,0 +1,134 @@
++"""Frames between the service and an agent.
++
++A frame is a 5 byte header (payload length, frame kind) and a payload.
++A message frame carries one JSON object. A data frame carries a chunk
++of a byte stream (process output, a git bundle) with the stream number
++in front, so many streams share the connection without any encoding
++cost.
++
++Both sides send a ping at a fixed interval and close the connection
++when nothing arrived for the timeout. A closed connection is the only
++failure signal: the service gives the runs of that agent to another
++one, and the agent stops everything it ran for the service.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import contextlib
++import json
++import ssl
++import struct
++import time
++from dataclasses import dataclass, field
++from typing import Any
++
++PROTOCOL_VERSION = 1
++
++# Largest frame a peer may send. One evaluation job must fit, and the
++# evaluator's own limit for a job is 64 MiB. Everything else is chunked
++# far below this.
++MAX_FRAME_SIZE = 80 * 1024 * 1024
++DATA_CHUNK_SIZE = 64 * 1024
++
++_HEADER = struct.Struct(">IB")
++_STREAM = struct.Struct(">I")
++_KIND_MESSAGE = 0
++_KIND_DATA = 1
++
++Message = dict[str, Any]
++
++
++class ConnectionLostError(Exception):
++    """The peer is gone: closed socket, broken frame or missed heartbeat."""
++
++
++@dataclass(frozen=True)
++class Data:
++    """A chunk of the byte stream `stream`."""
++
++    stream: int
++    chunk: bytes
++
++
++@dataclass
++class Channel:
++    reader: asyncio.StreamReader
++    writer: asyncio.StreamWriter
++    # Frames of concurrent senders must not interleave.
++    _write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
++    last_received: float = field(default_factory=time.monotonic)
++
++    @property
++    def peer_name(self) -> str | None:
++        """Common name of the peer's certificate; None without TLS."""
++        ssl_object = self.writer.get_extra_info("ssl_object")
++        if ssl_object is None:
++            return None
++        certificate = ssl_object.getpeercert()
++        for rdn in (certificate or {}).get("subject", ()):
++            for key, value in rdn:
++                if key == "commonName":
++                    return str(value)
++        return None
++
++    async def _send(self, kind: int, payload: bytes) -> None:
++        async with self._write_lock:
++            try:
++                self.writer.write(_HEADER.pack(len(payload), kind) + payload)
++                # Backpressure: a slow peer slows the sender, it does
++                # not grow our buffer.
++                await self.writer.drain()
++            except (OSError, ssl.SSLError) as e:
++                raise ConnectionLostError(str(e)) from e
++
++    async def send(self, message: Message) -> None:
++        await self._send(_KIND_MESSAGE, json.dumps(message).encode())
++
++    async def send_data(self, stream: int, data: bytes) -> None:
++        header = _STREAM.pack(stream)
++        for start in range(0, len(data), DATA_CHUNK_SIZE):
++            chunk = data[start : start + DATA_CHUNK_SIZE]
++            await self._send(_KIND_DATA, header + chunk)
++
++    async def receive(self) -> Message | Data:
++        try:
++            header = await self.reader.readexactly(_HEADER.size)
++            length, kind = _HEADER.unpack(header)
++            if length > MAX_FRAME_SIZE:
++                msg = f"frame of {length} bytes exceeds the limit"
++                raise ConnectionLostError(msg)
++            payload = await self.reader.readexactly(length)
++        except (asyncio.IncompleteReadError, OSError, ssl.SSLError) as e:
++            raise ConnectionLostError(str(e) or "connection closed") from e
++        self.last_received = time.monotonic()
++        if kind == _KIND_DATA and length >= _STREAM.size:
++            (stream,) = _STREAM.unpack_from(payload)
++            return Data(stream, payload[_STREAM.size :])
++        if kind == _KIND_MESSAGE:
++            try:
++                message = json.loads(payload)
++            except ValueError as e:
++                msg = f"invalid message frame: {e}"
++                raise ConnectionLostError(msg) from e
++            if isinstance(message, dict) and isinstance(message.get("t"), str):
++                return message
++        msg = f"invalid frame of kind {kind}"
++        raise ConnectionLostError(msg)
++
++    async def keepalive(self, interval: float, give_up_after: float) -> None:
++        """Send pings forever. Raises ConnectionLostError when the peer
++        sent nothing for `give_up_after` seconds."""
++        while True:
++            await asyncio.sleep(interval)
++            silence = time.monotonic() - self.last_received
++            if silence > give_up_after:
++                msg = f"no frame from the peer for {silence:.0f} seconds"
++                raise ConnectionLostError(msg)
++            await self.send({"t": "ping"})
++
++    async def close(self) -> None:
++        self.writer.close()
++        # A dead peer never completes the TLS shutdown.
++        with contextlib.suppress(OSError, ssl.SSLError, TimeoutError):
++            await asyncio.wait_for(self.writer.wait_closed(), timeout=5)
+diff --git a/nixbot/nixbot/bootstrap.py b/nixbot/nixbot/bootstrap.py
+index 14b710b..0a2e8aa 100644
+--- a/nixbot/nixbot/bootstrap.py
++++ b/nixbot/nixbot/bootstrap.py
+@@ -16,6 +16,8 @@ import asyncpg
+ import httpx
+ import uvicorn
+ 
++from .agents.pool import AgentPool
++from .agents.remote import RemoteBuildExecutor, RemoteEvalRunner
+ from .api_tokens import ApiTokenStore
+ from .auth import (
+     AuthzConfig,
+@@ -52,7 +54,7 @@ from .gitrepo import (
+ from .hook_secrets import WebhookSecrets
+ from .migrations import apply_migrations
+ from .nix_eval import CgroupLimiter, EvalRunner
+-from .orchestrator import Orchestrator
++from .orchestrator import EvalRunnerLike, Orchestrator
+ from .polling import PolledRepository, PollingService
+ from .repos import RepoStore
+ from .status import (
+@@ -83,6 +85,7 @@ if TYPE_CHECKING:
+     from uvicorn._types import ASGIApplication
+ 
+     from .config import Config
++    from .workload_identity import IdentityIssuer
+ 
+ from .service import (
+     CIService,
+@@ -243,6 +246,34 @@ def _forge_clients(config: Config) -> _ForgeClients:
+     return clients
+ 
+ 
++def _nix_runners(
++    config: Config, identity_issuer: IdentityIssuer | None
++) -> tuple[AgentPool | None, EvalRunnerLike, NixBuildExecutor]:
++    """What evaluates and builds: this host, or the agents."""
++    queue = FairScheduler(config.build_concurrency or os.cpu_count() or 4)
++    settings = BuildSettings(
++        log_dir=config.state_dir / "logs",
++        timeout=config.build_timeout,
++        max_silent_time=config.build_max_silent_time,
++        show_trace=config.show_trace_on_failure,
++        log_size_limit=config.log_size_limit,
++        store=config.build_store,
++        issuer=identity_issuer,
++    )
++    if config.agents is None:
++        return (
++            None,
++            EvalRunner(limiter=CgroupLimiter.create()),
++            NixBuildExecutor(queue, settings),
++        )
++    agents = AgentPool(config.agents)
++    return (
++        agents,
++        RemoteEvalRunner(agents),
++        RemoteBuildExecutor(queue, settings, agents),
++    )
++
++
+ async def build_service(config: Config) -> tuple[CIService, FastAPI]:
+     """Create the composed service and its ASGI app."""
+     # Normalize SQLAlchemy/asyncpg-style URLs before *both* consumers;
+@@ -283,24 +314,14 @@ async def build_service(config: Config) -> tuple[CIService, FastAPI]:
+                 days=config.workload_identity.key_rotation_days
+             ),
+         )
+-    executor = NixBuildExecutor(
+-        FairScheduler(config.build_concurrency or os.cpu_count() or 4),
+-        BuildSettings(
+-            log_dir=config.state_dir / "logs",
+-            timeout=config.build_timeout,
+-            max_silent_time=config.build_max_silent_time,
+-            show_trace=config.show_trace_on_failure,
+-            log_size_limit=config.log_size_limit,
+-            store=config.build_store,
+-            issuer=identity_issuer,
+-        ),
+-    )
++    agents, eval_runner, executor = _nix_runners(config, identity_issuer)
+     orchestrator = Orchestrator(
+         config=config,
+         pool=pool,
+         repos=RepoManager(config.state_dir),
+-        eval_runner=EvalRunner(limiter=CgroupLimiter.create()),
++        eval_runner=eval_runner,
+         executor=executor,
++        agents=agents,
+         identity_issuer=identity_issuer,
+         uploaders=[Uploader.create(c, pool) for c in config.uploaders],
+         failed_build_cache=lambda project_id: PostgresFailedBuildCache(
+@@ -331,6 +352,7 @@ async def build_service(config: Config) -> tuple[CIService, FastAPI]:
+         orchestrator.log_registry,
+         orchestrator.task_tokens,
+         identity_issuer=identity_issuer,
++        agents=agents,
+     )
+     ctx = app.state.web_context
+     authz = AuthzConfig(
+@@ -517,6 +539,8 @@ async def run_service(config: Config) -> None:
+         asyncio.create_task(service.scheduled_effects_loop()),
+         asyncio.create_task(service.work_loop()),
+     ]
++    if service.orchestrator.agents is not None:
++        tasks.append(asyncio.create_task(service.orchestrator.agents.serve()))
+ 
+     poller: PollingService | None = None
+     if config.pull_based is not None:
+diff --git a/nixbot/nixbot/build_reuse.py b/nixbot/nixbot/build_reuse.py
+index 8b4d0d5..62dbe77 100644
+--- a/nixbot/nixbot/build_reuse.py
++++ b/nixbot/nixbot/build_reuse.py
+@@ -224,7 +224,11 @@ async def post_process_skipped(
+             continue
+         # Forge-scoped paths: the same owner/repo on two forges
+         # must not share gc-roots or outputs files.
+-        if branches.do_register_gcroot(repo.default_branch, event.branch):
++        # With agents the output is in the store of an agent or in the
++        # build store. A gc-root would copy it to this host.
++        if o.agents is None and branches.do_register_gcroot(
++            repo.default_branch, event.branch
++        ):
+             try:
+                 await o.register_gcroot(o.config.gcroots_dir, repo.key, attr, out_path)
+             except GcrootRegistrationError as e:
+diff --git a/nixbot/nixbot/build_run.py b/nixbot/nixbot/build_run.py
+index 9bc9bec..85a256d 100644
+--- a/nixbot/nixbot/build_run.py
++++ b/nixbot/nixbot/build_run.py
+@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
+ 
+ from . import db
+ from .after_build import after_build
++from .agents.pool import AgentLostError
+ from .build_scheduler import (
+     AttributeResult,
+     AttributeStatus,
+@@ -32,7 +33,7 @@ from .events import BuildResult, EvalReport
+ from .executor import LogWriter, failure_excerpt
+ from .flake_prefetch import PrefetchError, prefetch_flake_inputs
+ from .live_warnings import LiveWarningAggregator
+-from .memory import calculate_eval_workers
++from .memory import calculate_eval_workers, configured_eval_workers
+ from .models import CacheStatus, NixEvalJobSuccess
+ from .nix_eval import EvalError, EvalResult, EvalSettings
+ from .post_build import build_props, run_post_build_steps
+@@ -153,7 +154,7 @@ async def run_build(
+     """Evaluate and build. Every attribute completion is one
+     transactional DB write, then the result is re-aggregated."""
+     try:
+-        await _run_build_inner(o, event, build, worktree_path, credentials)
++        await _run_build_attempts(o, event, build, worktree_path, credentials)
+     except Exception as e:
+         # Catch-all: a DB outage or GitError mid-eval would
+         # otherwise wedge the build in 'evaluating' with no
+@@ -179,24 +180,55 @@ async def run_build(
+         shutil.rmtree(o.gcroots_dir(build), ignore_errors=True)
+ 
+ 
++async def _run_build_attempts(
++    o: Orchestrator,
++    event: ChangeEvent,
++    build: BuildRecord,
++    worktree_path: Path,
++    credentials: FetchCredentials | None,
++) -> None:
++    """Run the build. With agents, a lost agent ends one attempt and
++    the next attempt gets another agent: the derivations of the lost
++    one are gone with its store, so the run starts at the evaluation.
++    What was built is in the build store and is not built again."""
++    if o.agents is None:
++        await _run_build_inner(o, event, build, worktree_path, credentials)
++        return
++    attempts = o.agents.config.run_attempts
++    for attempt in range(1, attempts + 1):
++        try:
++            await _run_build_inner(o, event, build, worktree_path, credentials)
++        except AgentLostError as e:
++            if attempt == attempts:
++                msg = f"lost the agent of the run {attempts} times, last: {e}"
++                raise RuntimeError(msg) from e
++            logger.warning(
++                "agent lost, starting the run again",
++                extra={"build_id": build.id_, "agent": str(e), "attempt": attempt},
++            )
++            await o.reset_build_for_restart(build.id_, None)
++            # The reset starts a new status generation.
++            refreshed = await q.get_build(o.pool, id_=build.id_)
++            if refreshed is None:
++                return
++            build = refreshed
++        else:
++            return
++        finally:
++            o.agents.release(build.id_)
++
++
+ def _eval_settings(
+     o: Orchestrator,
+     event: ChangeEvent,
+     build: BuildRecord,
+     credentials: FetchCredentials | None,
+ ) -> EvalSettings:
+-    # Auto-sized workers come with a matching per-worker memory
+-    # limit. The configured limit acts as a ceiling. An explicit
+-    # worker count keeps the configured limit as-is.
+-    worker_config = calculate_eval_workers()
+-    if o.config.eval_worker_count:
+-        worker_count = o.config.eval_worker_count
+-        eval_max_memory = o.config.eval_max_memory_size
+-    else:
+-        worker_count = worker_config.count
+-        eval_max_memory = min(
+-            o.config.eval_max_memory_size, worker_config.max_memory_mib
+-        )
++    workers = configured_eval_workers(
++        calculate_eval_workers(),
++        o.config.eval_worker_count,
++        o.config.eval_max_memory_size,
++    )
+     # PR-controlled eval can fetch arbitrary flake inputs with the
+     # netrc. An instance-wide token (Gitea/GitLab) would let a
+     # malicious PR read any private repo on the forge. Only
+@@ -209,9 +241,9 @@ def _eval_settings(
+         command=o.config.eval_command,
+         extra_rw_paths=o.config.eval_writable_paths,
+         timeout=o.config.eval_timeout,
+-        worker_count=worker_count,
+-        max_memory_size_mib=eval_max_memory,
+-        cgroup_limit_mib=worker_config.cgroup_limit_mib,
++        worker_count=workers.count,
++        max_memory_size_mib=workers.max_memory_mib,
++        cgroup_limit_mib=workers.cgroup_limit_mib,
+         show_trace=o.config.show_trace_on_failure,
+         netrc_file=netrc_file,
+         # The worktree's .git points into the central clone. The
+@@ -219,6 +251,7 @@ def _eval_settings(
+         extra_ro_paths=[o.repos.clone_path(event.repo.key)],
+         eval_systems=o.config.eval_systems,
+         legacy_attr_prefix=o.config.legacy_attr_prefix,
++        build_id=build.id_,
+     )
+ 
+ 
+@@ -295,13 +328,19 @@ async def _prefetch_inputs(
+     work even though the sandboxed evaluator has no SSH key (#86)."""
+     try:
+         async with asyncio.timeout(o.config.eval_timeout):
+-            await prefetch_flake_inputs(
+-                worktree_path,
+-                branch_config,
+-                o.gcroots_dir(build),
+-                credentials=credentials,
+-                cache_dir=o.config.state_dir / "cache" / "nix",
+-            )
++            if o.agents is not None:
++                netrc = None
++                if credentials is not None and credentials.netrc_file is not None:
++                    netrc = await asyncio.to_thread(credentials.netrc_file.read_text)
++                await o.agents.lease(build.id_).prefetch(branch_config, netrc)
++            else:
++                await prefetch_flake_inputs(
++                    worktree_path,
++                    branch_config,
++                    o.gcroots_dir(build),
++                    credentials=credentials,
++                    cache_dir=o.config.state_dir / "cache" / "nix",
++                )
+     except TimeoutError:
+         msg = (
+             "prefetching flake inputs timed out after "
+@@ -361,7 +400,7 @@ async def _evaluate(  # noqa: PLR0913
+             )
+ 
+     branch_config = BranchConfig.load(worktree_path)
+-    async with o.eval_slots:
++    async with o.eval_slot(event, build, worktree_path):
+         await db.set_build_status(o.pool, build.id_, BuildStatus.EVALUATING)
+         await _prefetch_inputs(o, build, worktree_path, branch_config, credentials)
+         settings = _eval_settings(o, event, build, credentials)
+@@ -482,6 +521,10 @@ async def _reusable_eval_jobs(
+     are still in the store; None means evaluate afresh."""
+     if build.tree_hash is None:
+         return None
++    if o.agents is not None:
++        # The derivations of the earlier evaluation are in the store of
++        # the agent that ran it. This run can be on another one.
++        return None
+     source_id = await q.find_completed_eval(
+         o.pool,
+         project_id=build.project_id,
+@@ -662,6 +705,9 @@ class _OrchestratorExecutor:
+     async def build(self, job: NixEvalJobSuccess) -> BuildOutcome:
+         try:
+             return await self._build_inner(job)
++        except AgentLostError:
++            # Not a result of this attribute: the whole run starts again.
++            raise
+         except Exception:
+             logger.exception(
+                 "unexpected error building attribute",
+diff --git a/nixbot/nixbot/config.py b/nixbot/nixbot/config.py
+index 521c23c..40dd0d9 100644
+--- a/nixbot/nixbot/config.py
++++ b/nixbot/nixbot/config.py
+@@ -238,6 +238,51 @@ class BuildStoreConfig(BaseModel):
+         return any(fnmatch.fnmatchcase(repo, pattern) for pattern in self.repos)
+ 
+ 
++# Hosts that only this machine can reach.
++LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
++
++
++class AgentsTlsConfig(BaseModel):
++    model_config = ConfigDict(extra="forbid")
++
++    cert_file: Path
++    key_file: Path
++    # An agent must present a certificate that this CA signed.
++    client_ca_file: Path
++
++
++class AgentsConfig(BaseModel):
++    """Agents on other machines do the Nix side of every build: they
++    evaluate and start the `nix build` clients. The service keeps the
++    queue, the statuses, the logs and the effects."""
++
++    model_config = ConfigDict(extra="forbid")
++
++    host: str = "127.0.0.1"
++    port: int = 8011
++    tls: AgentsTlsConfig | None = None
++    # fnmatch patterns for the common name of an agent's certificate.
++    # Empty accepts every certificate of the CA.
++    client_names: list[str] = []
++    # Both sides ping at this interval and give the peer up after the
++    # timeout. The timeout is how long a lost agent holds its runs.
++    heartbeat_interval: float = 10
++    heartbeat_timeout: float = 30
++    # How often a run starts again after its agent was lost.
++    run_attempts: int = Field(default=3, ge=1)
++    # Seconds between reloads of the listener certificate from disk.
++    certificate_reload_interval: float = 60 * 60
++
++    @model_validator(mode="after")
++    def _plain_text_only_on_loopback(self) -> AgentsConfig:
++        # An agent runs what the service sends, and the service trusts
++        # what an agent returns. Without TLS nothing proves who is who.
++        if self.tls is None and self.host not in LOOPBACK_HOSTS:
++            msg = "agents.tls is required unless agents.host is a loopback address"
++            raise ValueError(msg)
++        return self
++
++
+ class PrApprovalConfig(BaseModel):
+     """Hold pull requests from outside contributors until a maintainer
+     approves them (docs/GITHUB.md). GitHub only: the decision uses the
+@@ -397,6 +442,7 @@ class Config(BaseModel):
+     build_store: BuildStoreConfig | None = None
+     # Stores for individual repositories, consulted before `build_store`.
+     build_stores: list[BuildStoreConfig] = []
++    agents: AgentsConfig | None = None
+ 
+     gitea: GiteaConfig | None = None
+     gitlab: GitlabConfig | None = None
+@@ -464,6 +510,21 @@ class Config(BaseModel):
+             raise ValueError(msg)
+         return self
+ 
++    @model_validator(mode="after")
++    def _agents_keep_outputs_off_this_host(self) -> Config:
++        if self.agents is None:
++            return self
++        # Outputs are in the store of an agent or in the build store.
++        if self.uploaders:
++            msg = "agents and uploaders cannot be combined"
++            raise ValueError(msg)
++        # The token file of a build is minted on this host.
++        stores = [*self.build_stores, *([self.build_store] if self.build_store else [])]
++        if any(store.oidc_audience is not None for store in stores):
++            msg = "agents and build_store.oidc_audience cannot be combined"
++            raise ValueError(msg)
++        return self
++
+     @model_validator(mode="after")
+     def _per_repo_stores_are_scoped(self) -> Config:
+         # A store in `build_stores` without `repos` would shadow every
+diff --git a/nixbot/nixbot/executor.py b/nixbot/nixbot/executor.py
+index 31aebd9..b50f898 100644
+--- a/nixbot/nixbot/executor.py
++++ b/nixbot/nixbot/executor.py
+@@ -32,7 +32,7 @@ import re
+ import time
+ from collections import OrderedDict, deque
+ from dataclasses import dataclass, field
+-from typing import TYPE_CHECKING, Any
++from typing import TYPE_CHECKING, Any, Protocol
+ from urllib.parse import quote
+ 
+ import zstandard
+@@ -363,6 +363,28 @@ class BuildSettings:
+     issuer: IdentityIssuer | None = None
+ 
+ 
++class BuildProcess(Protocol):
++    """What the executor uses of a running `nix build`."""
++
++    @property
++    def stdout(self) -> asyncio.StreamReader | None: ...
++
++    @property
++    def returncode(self) -> int | None: ...
++
++    async def wait(self) -> int: ...
++
++
++class BuildProcessGroup(Protocol):
++    """A started `nix build`: nixbot_effects.proc.ProcessGroup for a
++    local one."""
++
++    @property
++    def proc(self) -> BuildProcess: ...
++
++    async def reap(self) -> None: ...
++
++
+ def build_installables(job: NixEvalJobSuccess) -> list[str]:
+     """What `nix build` should realise for this attribute: the derivation
+     itself, or only its missing dependencies for buildDependenciesOnly
+@@ -859,7 +881,7 @@ class NixBuildExecutor:
+             if on_start is not None and not await on_start():
+                 return BuildOutcome.cancelled
+             outcome, transient = await self._run_once(
+-                job, log_writer, cwd, cancel_event, on_built, identity, store
++                build_key, job, log_writer, cwd, cancel_event, on_built, identity, store
+             )
+             if outcome == BuildOutcome.failure and transient:
+                 if cancel_event.is_set():
+@@ -871,7 +893,14 @@ class NixBuildExecutor:
+                     b"\n\nnixbot: transient error detected, retrying once\n\n"
+                 )
+                 outcome, _ = await self._run_once(
+-                    job, log_writer, cwd, cancel_event, on_built, identity, store
++                    build_key,
++                    job,
++                    log_writer,
++                    cwd,
++                    cancel_event,
++                    on_built,
++                    identity,
++                    store,
+                 )
+             return outcome
+         finally:
+@@ -894,6 +923,7 @@ class NixBuildExecutor:
+ 
+     async def _run_once(  # noqa: PLR0913
+         self,
++        build_key: object,
+         job: NixEvalJobSuccess,
+         log_writer: LogWriter,
+         cwd: Path,
+@@ -904,31 +934,37 @@ class NixBuildExecutor:
+     ) -> tuple[BuildOutcome, bool]:
+         if cancel_event.is_set():
+             return BuildOutcome.cancelled, False
+-        out_link = cwd / f"result-{safe_attr_filename(job.attr)}"
+-        cmd = build_nix_command(job, self.settings, out_link, store)
+         async with self._store_env(identity, store) as env:
+-            return await self._run_nix(
+-                cmd, env, job, log_writer, cwd, cancel_event, on_built
+-            )
++            group = await self._start(build_key, job, cwd, env, store)
++            return await self._run_nix(group, job, log_writer, cancel_event, on_built)
+ 
+-    async def _run_nix(  # noqa: PLR0913
++    async def _start(
+         self,
+-        cmd: list[str],
+-        env: dict[str, str] | None,
++        build_key: object,  # noqa: ARG002
+         job: NixEvalJobSuccess,
+-        log_writer: LogWriter,
+         cwd: Path,
+-        cancel_event: asyncio.Event,
+-        on_built: Callable[[str], None] | None,
+-    ) -> tuple[BuildOutcome, bool]:
+-        group = await ProcessGroup.start(
+-            cmd,
++        env: dict[str, str] | None,
++        store: BuildStoreConfig | None,
++    ) -> BuildProcessGroup:
++        """Start `nix build` for the job. Subclasses start it elsewhere."""
++        out_link = cwd / f"result-{safe_attr_filename(job.attr)}"
++        return await ProcessGroup.start(
++            build_nix_command(job, self.settings, out_link, store),
+             cwd=cwd,
+             env=env,
+             stdout=asyncio.subprocess.PIPE,
+             stderr=asyncio.subprocess.STDOUT,
+             limit=STREAM_LIMIT,
+         )
++
++    async def _run_nix(
++        self,
++        group: BuildProcessGroup,
++        job: NixEvalJobSuccess,
++        log_writer: LogWriter,
++        cancel_event: asyncio.Event,
++        on_built: Callable[[str], None] | None,
++    ) -> tuple[BuildOutcome, bool]:
+         proc = group.proc
+         assert proc.stdout is not None  # noqa: S101
+ 
+@@ -948,7 +984,11 @@ class NixBuildExecutor:
+                 return_when=asyncio.FIRST_COMPLETED,
+             )
+             timed_out = not done
+-            if wait_task not in done:  # cancel requested or timeout
++            if wait_task in done:
++                # A build on an agent has no outcome when the agent is
++                # lost: the error must not look like a failed build.
++                wait_task.result()
++            else:  # cancel requested or timeout
+                 await group.reap()
+             await pump_task
+             if timed_out:
+diff --git a/nixbot/nixbot/memory.py b/nixbot/nixbot/memory.py
+index 041fb28..17d6583 100644
+--- a/nixbot/nixbot/memory.py
++++ b/nixbot/nixbot/memory.py
+@@ -160,3 +160,18 @@ def calculate_eval_workers(
+     return EvalWorkerConfig(
+         int(optimal_workers), int(eval_max_memory), int(memory_for_workers)
+     )
++
++
++def configured_eval_workers(
++    auto: EvalWorkerConfig, worker_count: int | None, max_memory_mib: int
++) -> EvalWorkerConfig:
++    """Eval workers within the configured limits. `auto` is what
++    calculate_eval_workers found for this host. Auto-sized workers come
++    with a matching per-worker memory limit and the configured limit
++    acts as a ceiling. An explicit worker count keeps the configured
++    limit as-is."""
++    if worker_count:
++        return EvalWorkerConfig(worker_count, max_memory_mib, auto.cgroup_limit_mib)
++    return EvalWorkerConfig(
++        auto.count, min(max_memory_mib, auto.max_memory_mib), auto.cgroup_limit_mib
++    )
+diff --git a/nixbot/nixbot/nix_eval.py b/nixbot/nixbot/nix_eval.py
+index 69bb369..d31ab34 100644
+--- a/nixbot/nixbot/nix_eval.py
++++ b/nixbot/nixbot/nix_eval.py
+@@ -107,6 +107,9 @@ class EvalSettings:
+     build_store_url: str | None = None
+     build_store_token_file: Path | None = None
+     build_store_credential_env: str = "NIX_GRPC_TOKEN_FILE"
++    # The build this evaluation belongs to, for a runner that keeps
++    # state for each build (the agent of the run).
++    build_id: int | None = None
+ 
+     @property
+     def memory_limit_mib(self) -> int:
+diff --git a/nixbot/nixbot/orchestrator.py b/nixbot/nixbot/orchestrator.py
+index d772ffb..5dbdecb 100644
+--- a/nixbot/nixbot/orchestrator.py
++++ b/nixbot/nixbot/orchestrator.py
+@@ -66,6 +66,7 @@ if TYPE_CHECKING:
+ 
+     import asyncpg
+ 
++    from .agents.pool import AgentPool
+     from .build_scheduler import BuildOutcome, FailedBuildCache
+     from .config import BuildStoreConfig, Config
+     from .db import BuildRecord
+@@ -131,6 +132,9 @@ class Orchestrator:
+     executor: AttributeExecutor
+     # Mints the eval's build store tokens.
+     identity_issuer: IdentityIssuer | None = None
++    # Set when agents do the Nix side of every run. eval_runner and
++    # executor are then the ones that work through a run's lease.
++    agents: AgentPool | None = None
+     reporter: StatusReporter = field(default_factory=NullStatusReporter)
+     uploaders: list[Uploader] = field(default_factory=list)
+     # Project id -> cache. Scoped so one project's failures cannot
+@@ -171,6 +175,24 @@ class Orchestrator:
+     def __post_init__(self) -> None:
+         self.eval_slots = asyncio.Semaphore(self.config.eval_concurrency)
+ 
++    @asynccontextmanager
++    async def eval_slot(
++        self, event: ChangeEvent, build: BuildRecord, worktree_path: Path
++    ) -> AsyncIterator[None]:
++        """Hold what one evaluation needs: a slot of this host, or an
++        agent that has the commit and a free slot."""
++        if self.agents is None:
++            async with self.eval_slots:
++                yield
++            return
++        async with self.agents.eval_slot(
++            build.id_,
++            event.repo.key,
++            self.repos.clone_path(event.repo.key),
++            worktree_path,
++        ):
++            yield
++
+     def release_run(self, build_id: int) -> None:
+         self.cancel_events.pop(build_id, None)
+         released, self._run_released = self._run_released, asyncio.Event()
+diff --git a/nixbot/nixbot/restart_dispatch.py b/nixbot/nixbot/restart_dispatch.py
+index eaddda2..f04060d 100644
+--- a/nixbot/nixbot/restart_dispatch.py
++++ b/nixbot/nixbot/restart_dispatch.py
+@@ -133,6 +133,10 @@ async def _resumable_eval_jobs(
+         # A partial set (crash or cancellation mid-eval) would resume as
+         # an incomplete build reporting success.
+         return None
++    if s.orchestrator.agents is not None:
++        # The derivations were in the store of the agent of that run.
++        # The next run can be on another one.
++        return None
+     if not resumable.has_attributes:
+         return None
+     unfinished_count = await q.count_unfinished_attributes(s.pool, build_id=build.id_)
+diff --git a/nixbot/nixbot/tests/agent_support.py b/nixbot/nixbot/tests/agent_support.py
+new file mode 100644
+index 0000000..61921d8
+--- /dev/null
++++ b/nixbot/nixbot/tests/agent_support.py
+@@ -0,0 +1,86 @@
++"""Helpers for tests with agents: a pool on a loopback port and agent
++processes as tasks of the test."""
++
++from __future__ import annotations
++
++import asyncio
++import contextlib
++from typing import TYPE_CHECKING, Any
++
++from nixbot.agents.config import AgentConfig
++from nixbot.agents.daemon import Agent
++from nixbot.agents.pool import AgentPool
++from nixbot.config import AgentsConfig
++
++if TYPE_CHECKING:
++    from collections.abc import AsyncIterator, Callable
++    from pathlib import Path
++
++
++async def wait_until(condition: Callable[[], object], timeout: float = 10) -> None:  # noqa: ASYNC109
++    async with asyncio.timeout(timeout):
++        # The conditions are files and state of another task.
++        while not condition():  # noqa: ASYNC110
++            await asyncio.sleep(0.01)
++
++
++@contextlib.asynccontextmanager
++async def running_pool(**kwargs: Any) -> AsyncIterator[AgentPool]:
++    config = AgentsConfig(
++        **{
++            "host": "127.0.0.1",
++            "port": 0,
++            "heartbeat_interval": 0.1,
++            "heartbeat_timeout": 5,
++            **kwargs,
++        }
++    )
++    pool = AgentPool(config)
++    task = asyncio.create_task(pool.serve())
++    try:
++        await wait_until(lambda: pool.port is not None or task.done())
++        if task.done():
++            task.result()
++        yield pool
++    finally:
++        task.cancel()
++        await asyncio.gather(task, return_exceptions=True)
++
++
++def agent_config(
++    pool: AgentPool, state_dir: Path, name: str, **kwargs: Any
++) -> AgentConfig:
++    assert pool.port is not None
++    return AgentConfig(
++        **{
++            "server_host": "127.0.0.1",
++            "server_port": pool.port,
++            "name": name,
++            "state_dir": state_dir,
++            "heartbeat_interval": 0.1,
++            "heartbeat_timeout": 5,
++            "reconnect_delay": 0.05,
++            **kwargs,
++        }
++    )
++
++
++@contextlib.asynccontextmanager
++async def running_agent(
++    pool: AgentPool,
++    state_dir: Path,
++    name: str = "agent-1",
++    eval_runner: object | None = None,
++    **kwargs: Any,
++) -> AsyncIterator[asyncio.Task[None]]:
++    """An agent connected to the pool. Cancel the task to lose it."""
++    agent = Agent(agent_config(pool, state_dir, name, **kwargs))
++    if eval_runner is not None:
++        agent.eval_runner = eval_runner  # type: ignore[assignment]
++    task = asyncio.create_task(agent.run())
++    try:
++        await wait_until(lambda: any(a.name == name for a in pool.agents()))
++        yield task
++    finally:
++        task.cancel()
++        await asyncio.gather(task, return_exceptions=True)
+diff --git a/nixbot/nixbot/tests/conftest.py b/nixbot/nixbot/tests/conftest.py
+index 61fa23d..052d078 100644
+--- a/nixbot/nixbot/tests/conftest.py
++++ b/nixbot/nixbot/tests/conftest.py
+@@ -3,7 +3,9 @@ upstream git repo, and work-queue isolation."""
+ 
+ from __future__ import annotations
+ 
++import os
+ import shutil
++import stat
+ import subprocess
+ from typing import TYPE_CHECKING
+ 
+@@ -83,3 +85,33 @@ def fresh_work_queue(postgres_dsn: str) -> None:
+ def _fake_effects(monkeypatch: pytest.MonkeyPatch) -> None:
+     """Real discovery would evaluate the flake with nix."""
+     monkeypatch.setattr("nixbot.orchestrator.default_effects", FakeEffects)
++
++
++@pytest.fixture
++def fake_nix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
++    """A fake `nix` on PATH controlled by environment-ish marker files."""
++    bindir = tmp_path / "bin"
++    bindir.mkdir()
++    script = bindir / "nix"
++    script.write_text(
++        f"""#!/bin/sh
++control={tmp_path}/control
++echo "building $@"
++case "$(cat "$control" 2>/dev/null)" in
++  fail) echo "error: builder failed with exit code 1"; exit 1 ;;
++  transient-once)
++    echo transient > "$control"
++    echo "error: unable to download 'https://cache': Connection reset by peer"
++    exit 1 ;;
++  transient) echo ok; exit 0 ;;
++  hang) sleep 60 ;;
++  hangpid) echo $$ > {tmp_path}/pid; sleep 60 ;;
++  racepid) echo $$ > {tmp_path}/pid; echo ok ;;
++  events) cat {tmp_path}/events ;;
++  *) echo ok; exit 0 ;;
++esac
++"""
++    )
++    script.chmod(script.stat().st_mode | stat.S_IEXEC)
++    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
++    return tmp_path / "control"
+diff --git a/nixbot/nixbot/tests/test_agents.py b/nixbot/nixbot/tests/test_agents.py
+new file mode 100644
+index 0000000..714c37d
+--- /dev/null
++++ b/nixbot/nixbot/tests/test_agents.py
+@@ -0,0 +1,619 @@
++"""Agents: the wire format, the transfer of a commit, placement, and
++what the service sees when an agent is lost."""
++
++from __future__ import annotations
++
++import asyncio
++import contextlib
++import datetime
++import ipaddress
++import os
++import signal
++import ssl
++import struct
++from typing import TYPE_CHECKING
++
++import pytest
++from cryptography import x509
++from cryptography.hazmat.primitives import hashes, serialization
++from cryptography.hazmat.primitives.asymmetric import ec
++from cryptography.x509.oid import NameOID
++from pydantic import ValidationError
++
++from nixbot.agents.config import AgentConfig
++from nixbot.agents.daemon import Agent, AgentRefusedError
++from nixbot.agents.pool import AgentConnection, AgentLostError
++from nixbot.agents.remote import RemoteBuildExecutor, RemoteEvalRunner
++from nixbot.agents.wire import (
++    DATA_CHUNK_SIZE,
++    MAX_FRAME_SIZE,
++    PROTOCOL_VERSION,
++    Channel,
++    ConnectionLostError,
++    Data,
++)
++from nixbot.build_scheduler import BuildOutcome
++from nixbot.config import AgentsConfig, BuildStoreConfig, Config
++from nixbot.executor import BuildSettings, FairScheduler, LogWriter, read_log
++from nixbot.flake_prefetch import PrefetchError
++from nixbot.nix_eval import EvalError, EvalSettings
++from nixbot.repo_config import BranchConfig
++from nixbot.web.metrics import _agent_metrics, _Gauges
++
++from .agent_support import agent_config, running_agent, running_pool, wait_until
++from .support import git, mk_job
++from .test_orchestrator import FakeEvalRunner
++
++if TYPE_CHECKING:
++    from collections.abc import AsyncIterator
++    from pathlib import Path
++
++    from nixbot.gitrepo import FetchCredentials
++
++REPO = "gitea/acme/widget"
++STREAM = 7
++KILLED = -signal.SIGKILL
++
++
++@contextlib.asynccontextmanager
++async def channel_pair() -> AsyncIterator[tuple[Channel, Channel]]:
++    accepted: asyncio.Future[Channel] = asyncio.get_running_loop().create_future()
++
++    async def accept(
++        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
++    ) -> None:
++        accepted.set_result(Channel(reader, writer))
++
++    server = await asyncio.start_server(accept, "127.0.0.1", 0)
++    port = server.sockets[0].getsockname()[1]
++    client = Channel(*await asyncio.open_connection("127.0.0.1", port))
++    try:
++        yield client, await accepted
++    finally:
++        await client.close()
++        await (await accepted).close()
++        server.close()
++
++
++def checkout(upstream: Path, tmp_path: Path, name: str = "wt") -> tuple[Path, Path]:
++    """What the service has for a run: its clone and a worktree."""
++    clone = tmp_path / "clone.git"
++    if not clone.exists():
++        git(tmp_path, "clone", "--quiet", "--bare", str(upstream), str(clone))
++    else:
++        git(clone, "fetch", "--quiet", str(upstream), "+HEAD:refs/heads/next")
++    rev = git(upstream, "rev-parse", "HEAD")
++    worktree = tmp_path / name
++    git(clone, "worktree", "add", "--quiet", "--detach", str(worktree), rev)
++    return clone, worktree
++
++
++def process_gone(pid: int) -> bool:
++    try:
++        os.kill(pid, 0)
++    except ProcessLookupError:
++        return True
++    return False
++
++
++def eval_settings(tmp_path: Path, build_id: int) -> EvalSettings:
++    return EvalSettings(gc_roots_dir=tmp_path / "gcroots", build_id=build_id)
++
++
++# --- wire ---------------------------------------------------------------------
++
++
++async def test_frames_keep_their_order_and_content() -> None:
++    async with channel_pair() as (client, server):
++        blob = os.urandom(3 * DATA_CHUNK_SIZE + 17)
++        await client.send({"t": "eval", "id": 1})
++        await client.send_data(STREAM, blob)
++        await client.send({"t": "end", "stream": STREAM})
++
++        assert await server.receive() == {"t": "eval", "id": 1}
++        received = b""
++        while isinstance(frame := await server.receive(), Data):
++            assert frame.stream == STREAM
++            received += frame.chunk
++        assert received == blob
++        assert frame == {"t": "end", "stream": STREAM}
++
++
++async def test_broken_frames_end_the_connection() -> None:
++    async with channel_pair() as (client, server):
++        client.writer.write(struct.pack(">IB", MAX_FRAME_SIZE + 1, 0))
++        with pytest.raises(ConnectionLostError, match="exceeds the limit"):
++            await server.receive()
++    async with channel_pair() as (client, server):
++        client.writer.write(struct.pack(">IB", 2, 0) + b"[]")
++        with pytest.raises(ConnectionLostError, match="invalid frame"):
++            await server.receive()
++    async with channel_pair() as (client, server):
++        await client.close()
++        with pytest.raises(ConnectionLostError):
++            await server.receive()
++
++
++async def test_keepalive_gives_a_silent_peer_up() -> None:
++    async with channel_pair() as (client, server):
++        del server
++        with pytest.raises(ConnectionLostError, match="no frame from the peer"):
++            await client.keepalive(interval=0.01, give_up_after=0.05)
++
++
++# --- configuration ------------------------------------------------------------
++
++
++def test_plain_text_needs_a_loopback_address(tmp_path: Path) -> None:
++    with pytest.raises(ValidationError, match=r"agents\.tls is required"):
++        AgentsConfig(host="::")
++    with pytest.raises(ValidationError, match="tls is required"):
++        AgentConfig(server_host="ci.example.org", state_dir=tmp_path)
++    assert AgentsConfig(host="127.0.0.1").tls is None
++
++
++def test_agents_exclude_what_needs_outputs_on_the_service(tmp_path: Path) -> None:
++    base = {
++        "db_url": "unused",
++        "build_systems": ["x86_64-linux"],
++        "url": "https://ci.test",
++        "state_dir": tmp_path,
++        "agents": {"host": "127.0.0.1"},
++    }
++    with pytest.raises(ValidationError, match=r"agents and build_store\.oidc_audience"):
++        Config.model_validate(
++            {**base, "build_store": {"url": "grpc://farm", "oidc_audience": "farm"}}
++        )
++    assert Config.model_validate(base).agents is not None
++
++
++# --- a run on an agent --------------------------------------------------------
++
++
++async def test_run_on_an_agent(tmp_path: Path, upstream: Path, fake_nix: Path) -> None:
++    """The agent gets the commit, evaluates, builds, and drops its
++    checkout when the run ends."""
++    del fake_nix
++    clone, worktree = checkout(upstream, tmp_path)
++    rev = git(worktree, "rev-parse", "HEAD")
++    runner = FakeEvalRunner([mk_job("a"), mk_job("b")], warnings=["careful"])
++    state = tmp_path / "agent"
++    async with running_pool() as pool, running_agent(pool, state, eval_runner=runner):
++        seen: list[str] = []
++        warnings: list[str] = []
++
++        async def on_jobs(jobs: list) -> None:
++            seen.extend(job.attr for job in jobs)
++
++        async def on_stderr_line(line: str) -> None:
++            warnings.append(line)
++
++        async with pool.eval_slot(1, REPO, clone, worktree) as lease:
++            agent_worktree = state / "runs" / lease.run / "worktree"
++            assert git(agent_worktree, "rev-parse", "HEAD") == rev
++            assert (agent_worktree / "flake.nix").read_text() == (
++                worktree / "flake.nix"
++            ).read_text()
++            assert [a.evals for a in pool.agents()] == [1]
++
++            result = await RemoteEvalRunner(pool).run(
++                worktree,
++                BranchConfig(attribute="hydraJobs"),
++                eval_settings(tmp_path, 1),
++                on_jobs=on_jobs,
++                on_stderr_line=on_stderr_line,
++            )
++        assert [job.attr for job in result.jobs] == ["a", "b"]
++        assert result.jobs[0] == mk_job("a")
++        assert result.duration_ms == runner.duration_ms
++        assert seen == ["a", "b"]
++        assert warnings == ["warning: careful"]
++        # The slot is free again, the run still holds the agent.
++        assert [(a.evals, a.runs) for a in pool.agents()] == [(0, 1)]
++
++        executor = RemoteBuildExecutor(
++            FairScheduler(2), BuildSettings(log_dir=tmp_path), pool
++        )
++        writer = LogWriter(path=tmp_path / "log.zst")
++        outcome = await executor.build_attribute(
++            1,
++            mk_job("a"),
++            writer,
++            worktree,
++            store=BuildStoreConfig(url="grpc://farm"),
++        )
++        await writer.close()
++        assert outcome == BuildOutcome.success
++        log = read_log(tmp_path / "log.zst").decode()
++        assert "--store grpc://farm --eval-store auto /nix/store/a.drv^*" in log
++
++        pool.release(1)
++        await wait_until(lambda: not agent_worktree.exists())
++        assert [a.runs for a in pool.agents()] == [0]
++        with pytest.raises(RuntimeError, match="has no agent"):
++            pool.lease(1)
++
++
++async def test_eval_errors_keep_their_kind(tmp_path: Path, upstream: Path) -> None:
++    clone, worktree = checkout(upstream, tmp_path)
++    runner = FakeEvalRunner([], error=EvalError("attribute 'checks' missing"))
++    async with (
++        running_pool() as pool,
++        running_agent(pool, tmp_path / "agent", eval_runner=runner),
++        pool.eval_slot(1, REPO, clone, worktree),
++    ):
++        with pytest.raises(EvalError, match="attribute 'checks' missing"):
++            await RemoteEvalRunner(pool).run(
++                worktree, BranchConfig(), eval_settings(tmp_path, 1)
++            )
++
++
++async def test_prefetch_runs_on_the_agent_with_the_credentials(
++    tmp_path: Path, upstream: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    clone, worktree = checkout(upstream, tmp_path)
++    seen: dict[str, object] = {}
++
++    async def fake_prefetch(
++        worktree_path: Path,
++        branch_config: BranchConfig,
++        gc_roots_dir: Path,
++        credentials: FetchCredentials | None = None,
++        cache_dir: Path | None = None,
++    ) -> None:
++        del gc_roots_dir, cache_dir
++        if branch_config.lock_file == "broken.lock":
++            msg = "nix flake failed with exit code 1"
++            raise PrefetchError(msg)
++        netrc = credentials.netrc_file if credentials is not None else None
++        seen["netrc"] = netrc.read_text() if netrc is not None else None
++        seen["worktree"] = worktree_path
++
++    monkeypatch.setattr("nixbot.agents.daemon.prefetch_flake_inputs", fake_prefetch)
++    async with (
++        running_pool() as pool,
++        running_agent(pool, tmp_path / "agent"),
++        pool.eval_slot(1, REPO, clone, worktree) as lease,
++    ):
++        await lease.prefetch(BranchConfig(), "machine git.test password secret")
++        assert seen["netrc"] == "machine git.test password secret"
++        assert seen["worktree"] == tmp_path / "agent" / "runs" / lease.run / "worktree"
++        await lease.prefetch(BranchConfig(), None)
++        assert seen["netrc"] is None
++        with pytest.raises(PrefetchError, match="nix flake failed"):
++            await lease.prefetch(BranchConfig(lock_file="broken.lock"), None)
++
++
++async def test_a_commit_is_sent_once_and_later_only_what_is_new(
++    tmp_path: Path, upstream: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    (upstream / "large").write_bytes(os.urandom(256 * 1024))
++    git(upstream, "add", ".")
++    git(upstream, "commit", "--quiet", "-m", "large")
++    clone, worktree = checkout(upstream, tmp_path)
++
++    sent: list[int] = []
++    send_data = AgentConnection.send_data
++
++    async def counting(self: AgentConnection, stream: int, data: bytes) -> None:
++        sent.append(len(data))
++        await send_data(self, stream, data)
++
++    monkeypatch.setattr(AgentConnection, "send_data", counting)
++    async with running_pool() as pool, running_agent(pool, tmp_path / "agent"):
++        async with pool.eval_slot(1, REPO, clone, worktree):
++            pass
++        first = sum(sent)
++        assert first > 256 * 1024
++        pool.release(1)
++
++        sent.clear()
++        async with pool.eval_slot(2, REPO, clone, worktree):
++            pass
++        assert sent == []
++        pool.release(2)
++
++        (upstream / "small").write_text("x")
++        git(upstream, "add", ".")
++        git(upstream, "commit", "--quiet", "-m", "small")
++        _, second_worktree = checkout(upstream, tmp_path, "wt2")
++        async with pool.eval_slot(3, REPO, clone, second_worktree) as lease:
++            agent_worktree = tmp_path / "agent" / "runs" / lease.run / "worktree"
++            assert (agent_worktree / "small").read_text() == "x"
++        assert 0 < sum(sent) < first // 10
++
++
++# --- builds -------------------------------------------------------------------
++
++
++async def test_build_output_and_exit_code_arrive(
++    tmp_path: Path, upstream: Path, fake_nix: Path
++) -> None:
++    clone, worktree = checkout(upstream, tmp_path)
++    fake_nix.write_text("fail")
++    async with (
++        running_pool() as pool,
++        running_agent(pool, tmp_path / "agent"),
++        pool.eval_slot(1, REPO, clone, worktree) as lease,
++    ):
++        group = lease.start_build(
++            {"job": mk_job("a").model_dump(mode="json"), "store_url": None}
++        )
++        output = await group.proc.stdout.read()
++        assert b"error: builder failed with exit code 1" in output
++        assert await group.proc.wait() == 1
++        assert group.proc.returncode == 1
++
++
++async def test_reap_stops_the_build_on_the_agent(
++    tmp_path: Path, upstream: Path, fake_nix: Path
++) -> None:
++    clone, worktree = checkout(upstream, tmp_path)
++    fake_nix.write_text("hangpid")
++    pid_file = tmp_path / "pid"
++    async with (
++        running_pool() as pool,
++        running_agent(pool, tmp_path / "agent"),
++        pool.eval_slot(1, REPO, clone, worktree) as lease,
++    ):
++        group = lease.start_build(
++            {"job": mk_job("a").model_dump(mode="json"), "store_url": None}
++        )
++        await wait_until(pid_file.exists)
++        await wait_until(lambda: pid_file.read_text().strip())
++        pid = int(pid_file.read_text())
++        await group.reap()
++        assert group.proc.returncode == KILLED
++        assert await group.proc.wait() == KILLED
++        await wait_until(lambda: process_gone(pid))
++
++
++# --- a lost agent -------------------------------------------------------------
++
++
++async def test_a_lost_agent_ends_its_leases(
++    tmp_path: Path, upstream: Path, fake_nix: Path
++) -> None:
++    clone, worktree = checkout(upstream, tmp_path)
++    fake_nix.write_text("hangpid")
++    pid_file = tmp_path / "pid"
++    runner = FakeEvalRunner([mk_job("a")], block=asyncio.Event())
++    async with running_pool() as pool:
++        async with (
++            running_agent(pool, tmp_path / "agent", eval_runner=runner) as agent,
++            pool.eval_slot(1, REPO, clone, worktree) as lease,
++        ):
++            evaluation = asyncio.create_task(
++                RemoteEvalRunner(pool).run(
++                    worktree, BranchConfig(), eval_settings(tmp_path, 1)
++                )
++            )
++            group = lease.start_build(
++                {"job": mk_job("a").model_dump(mode="json"), "store_url": None}
++            )
++            await runner.started.wait()
++            await wait_until(pid_file.exists)
++            await wait_until(lambda: pid_file.read_text().strip())
++            pid = int(pid_file.read_text())
++
++            agent.cancel()
++            with pytest.raises(AgentLostError):
++                await evaluation
++            with pytest.raises(AgentLostError):
++                await group.proc.wait()
++            with pytest.raises(AgentLostError):
++                pool.lease(1)
++        await wait_until(lambda: pool.agents() == [])
++        # The agent stopped what it ran for the lost connection.
++        await wait_until(lambda: process_gone(pid))
++        assert not (tmp_path / "agent" / "runs" / lease.run).exists()
++
++
++async def test_a_silent_agent_is_given_up() -> None:
++    async with running_pool(heartbeat_interval=0.05, heartbeat_timeout=0.3) as pool:
++        assert pool.port is not None
++        channel = Channel(*await asyncio.open_connection("127.0.0.1", pool.port))
++        await channel.send(
++            {
++                "t": "hello",
++                "protocol": PROTOCOL_VERSION,
++                "name": "mute",
++                "eval_slots": 1,
++            }
++        )
++        assert await channel.receive() == {"t": "welcome"}
++        await wait_until(lambda: [a.name for a in pool.agents()] == ["mute"])
++        # It keeps the socket open and says nothing more.
++        await wait_until(lambda: pool.agents() == [])
++        await channel.close()
++
++
++async def test_an_agent_of_another_protocol_is_refused(tmp_path: Path) -> None:
++    async with running_pool() as pool:
++        assert pool.port is not None
++        channel = Channel(*await asyncio.open_connection("127.0.0.1", pool.port))
++        await channel.send(
++            {"t": "hello", "protocol": 0, "name": "old", "eval_slots": 1}
++        )
++        answer = await channel.receive()
++        assert not isinstance(answer, Data)
++        assert answer["t"] == "refused"
++        assert pool.agents() == []
++        await channel.close()
++
++        agent = Agent(agent_config(pool, tmp_path, "zero", eval_slots=1))
++        agent.config.eval_slots = 0
++        with pytest.raises(AgentRefusedError, match="no evaluation slot"):
++            await agent.serve_once()
++
++
++# --- placement ----------------------------------------------------------------
++
++
++async def test_a_run_waits_for_a_free_evaluation_slot(
++    tmp_path: Path, upstream: Path
++) -> None:
++    clone, worktree = checkout(upstream, tmp_path)
++    async with running_pool() as pool, running_agent(pool, tmp_path / "agent"):
++        async with pool.eval_slot(1, REPO, clone, worktree):
++            entered = asyncio.Event()
++
++            async def second() -> None:
++                async with pool.eval_slot(2, REPO, clone, worktree):
++                    entered.set()
++
++            waiter = asyncio.create_task(second())
++            await asyncio.sleep(0.2)
++            assert not entered.is_set()
++        await waiter
++        assert entered.is_set()
++
++
++async def test_runs_spread_over_the_agents(tmp_path: Path, upstream: Path) -> None:
++    clone, worktree = checkout(upstream, tmp_path)
++    async with (
++        running_pool() as pool,
++        running_agent(pool, tmp_path / "one", "one", eval_slots=2),
++        running_agent(pool, tmp_path / "two", "two", eval_slots=2),
++        pool.eval_slot(1, REPO, clone, worktree) as first,
++        pool.eval_slot(2, REPO, clone, worktree) as second,
++    ):
++        assert {first.conn.name, second.conn.name} == {"one", "two"}
++
++
++async def test_a_run_waits_for_the_first_agent(tmp_path: Path, upstream: Path) -> None:
++    clone, worktree = checkout(upstream, tmp_path)
++    async with running_pool() as pool:
++        entered = asyncio.Event()
++
++        async def run() -> None:
++            async with pool.eval_slot(1, REPO, clone, worktree):
++                entered.set()
++
++        waiter = asyncio.create_task(run())
++        await asyncio.sleep(0.1)
++        assert not entered.is_set()
++        async with running_agent(pool, tmp_path / "agent"):
++            await waiter
++
++
++async def test_metrics_show_the_agents_and_the_waiting_runs(
++    tmp_path: Path, upstream: Path
++) -> None:
++    clone, worktree = checkout(upstream, tmp_path)
++    async with running_pool() as pool:
++        waiter = asyncio.create_task(
++            pool.eval_slot(1, REPO, clone, worktree).__aenter__()
++        )
++        await wait_until(lambda: pool.waiting == 1)
++        gauges = _Gauges()
++        _agent_metrics(gauges, pool)
++        assert "nixbot_agent_waiting_runs 1" in gauges.lines
++
++        async with running_agent(pool, tmp_path / "agent", "one", eval_slots=2):
++            await waiter
++            gauges = _Gauges()
++            _agent_metrics(gauges, pool)
++            assert 'nixbot_agent_eval_slots{agent="one"} 2' in gauges.lines
++            assert 'nixbot_agent_evaluations{agent="one"} 1' in gauges.lines
++            assert 'nixbot_agent_runs{agent="one"} 1' in gauges.lines
++            assert "nixbot_agent_waiting_runs 0" in gauges.lines
++
++
++# --- TLS ----------------------------------------------------------------------
++
++
++def _certificate(
++    directory: Path,
++    name: str,
++    issuer: tuple[x509.Certificate, ec.EllipticCurvePrivateKey] | None = None,
++) -> tuple[x509.Certificate, ec.EllipticCurvePrivateKey]:
++    key = ec.generate_private_key(ec.SECP256R1())
++    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
++    now = datetime.datetime.now(datetime.UTC)
++    builder = (
++        x509.CertificateBuilder()
++        .subject_name(subject)
++        .issuer_name(issuer[0].subject if issuer else subject)
++        .public_key(key.public_key())
++        .serial_number(x509.random_serial_number())
++        .not_valid_before(now - datetime.timedelta(minutes=1))
++        .not_valid_after(now + datetime.timedelta(hours=1))
++        .add_extension(
++            x509.BasicConstraints(ca=issuer is None, path_length=None), critical=True
++        )
++        .add_extension(
++            x509.SubjectAlternativeName(
++                [x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]
++            ),
++            critical=False,
++        )
++    )
++    certificate = builder.sign(issuer[1] if issuer else key, hashes.SHA256())
++    (directory / f"{name}.crt").write_bytes(
++        certificate.public_bytes(serialization.Encoding.PEM)
++    )
++    (directory / f"{name}.key").write_bytes(
++        key.private_bytes(
++            serialization.Encoding.PEM,
++            serialization.PrivateFormat.PKCS8,
++            serialization.NoEncryption(),
++        )
++    )
++    return certificate, key
++
++
++async def test_only_agents_with_a_certificate_of_the_ca_get_in(tmp_path: Path) -> None:
++    ca = _certificate(tmp_path, "ca")
++    for name in ("service", "ci-builder", "lb-builder"):
++        _certificate(tmp_path, name, ca)
++    stranger_ca = _certificate(tmp_path, "stranger-ca")
++    _certificate(tmp_path, "ci-stranger", stranger_ca)
++
++    def tls(name: str) -> dict[str, Path]:
++        return {
++            "cert_file": tmp_path / f"{name}.crt",
++            "key_file": tmp_path / f"{name}.key",
++            "ca_file": tmp_path / "ca.crt",
++        }
++
++    async with running_pool(
++        tls={
++            "cert_file": tmp_path / "service.crt",
++            "key_file": tmp_path / "service.key",
++            "client_ca_file": tmp_path / "ca.crt",
++        },
++        client_names=["ci-*"],
++    ) as pool:
++        async with running_agent(pool, tmp_path / "a", "member", tls=tls("ci-builder")):
++            assert [a.name for a in pool.agents()] == ["member"]
++
++        wrong_name = Agent(
++            agent_config(pool, tmp_path / "b", "lb", tls=tls("lb-builder"))
++        )
++        with pytest.raises(AgentRefusedError, match="is not an agent"):
++            await wrong_name.serve_once()
++
++        stranger = Agent(
++            agent_config(pool, tmp_path / "c", "stranger", tls=tls("ci-stranger"))
++        )
++        with pytest.raises((ConnectionLostError, ssl.SSLError, OSError)):
++            await stranger.serve_once()
++
++        assert pool.port is not None
++        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
++        context.load_verify_locations(tmp_path / "ca.crt")
++        # TLS 1.3: the client learns after its handshake that the
++        # service wants a certificate.
++        port = pool.port
++
++        async def connect_without_certificate() -> None:
++            channel = Channel(
++                *await asyncio.open_connection("127.0.0.1", port, ssl=context)
++            )
++            await channel.send({"t": "hello"})
++            await channel.receive()
++
++        with pytest.raises((ConnectionLostError, ssl.SSLError, OSError)):
++            await connect_without_certificate()
++        assert pool.agents() == []
+diff --git a/nixbot/nixbot/tests/test_executor.py b/nixbot/nixbot/tests/test_executor.py
+index b447041..5d35406 100644
+--- a/nixbot/nixbot/tests/test_executor.py
++++ b/nixbot/nixbot/tests/test_executor.py
+@@ -309,36 +309,6 @@ def test_is_transient_error() -> None:
+ # --- NixBuildExecutor with fake nix -----------------------------------------
+ 
+ 
+-@pytest.fixture
+-def fake_nix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+-    """A fake `nix` on PATH controlled by environment-ish marker files."""
+-    bindir = tmp_path / "bin"
+-    bindir.mkdir()
+-    script = bindir / "nix"
+-    script.write_text(
+-        f"""#!/bin/sh
+-control={tmp_path}/control
+-echo "building $@"
+-case "$(cat "$control" 2>/dev/null)" in
+-  fail) echo "error: builder failed with exit code 1"; exit 1 ;;
+-  transient-once)
+-    echo transient > "$control"
+-    echo "error: unable to download 'https://cache': Connection reset by peer"
+-    exit 1 ;;
+-  transient) echo ok; exit 0 ;;
+-  hang) sleep 60 ;;
+-  hangpid) echo $$ > {tmp_path}/pid; sleep 60 ;;
+-  racepid) echo $$ > {tmp_path}/pid; echo ok ;;
+-  events) cat {tmp_path}/events ;;
+-  *) echo ok; exit 0 ;;
+-esac
+-"""
+-    )
+-    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+-    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+-    return tmp_path / "control"
+-
+-
+ async def run_build(
+     tmp_path: Path,
+     settings: BuildSettings | None = None,
+diff --git a/nixbot/nixbot/tests/test_orchestrator.py b/nixbot/nixbot/tests/test_orchestrator.py
+index b71c12b..578dbca 100644
+--- a/nixbot/nixbot/tests/test_orchestrator.py
++++ b/nixbot/nixbot/tests/test_orchestrator.py
+@@ -17,6 +17,7 @@ from nixbot_effects import EffectError, EventEffectMeta
+ 
+ from nixbot import build_run as build_run_mod
+ from nixbot import db
++from nixbot.agents.remote import RemoteBuildExecutor, RemoteEvalRunner
+ from nixbot.build_scheduler import (
+     AttributeResult,
+     AttributeStatus,
+@@ -27,7 +28,12 @@ from nixbot.db import BuildStatus
+ from nixbot.db_gen import builds as builds_q
+ from nixbot.effects import EffectMeta, EffectsContext
+ from nixbot.events import BuildResult, ChangeEvent, EvalReport, RepoInfo
+-from nixbot.executor import attribute_log_path, effect_run_log_path
++from nixbot.executor import (
++    BuildSettings,
++    FairScheduler,
++    attribute_log_path,
++    effect_run_log_path,
++)
+ from nixbot.gcroots import GcrootRegistrationError
+ from nixbot.gitrepo import FetchCredentials, RepoManager
+ from nixbot.memory import EvalWorkerConfig
+@@ -37,6 +43,7 @@ from nixbot.orchestrator import AttributeExecutor, EvalRunnerLike, Orchestrator
+ from nixbot.recovery import fail_interrupted_effects
+ from nixbot.work_queue import WorkItem, WorkQueue
+ 
++from .agent_support import running_agent, running_pool, wait_until
+ from .support import (
+     FakeCache,
+     FakeEffects,
+@@ -53,6 +60,7 @@ if TYPE_CHECKING:
+ 
+     import asyncpg
+ 
++    from nixbot.agents.pool import AgentPool
+     from nixbot.db import BuildRecord
+     from nixbot.executor import LogWriter
+     from nixbot.models import NixEvalJobSuccess
+@@ -2932,3 +2940,140 @@ async def test_reuse_with_missing_output_still_post_processes(
+     assert await pool.fetchval(
+         "SELECT count(*) FROM work_queue WHERE kind = 'refresh-schedules'"
+     )
++
++
++# --- agents -------------------------------------------------------------------
++
++
++@pytest.fixture
++def agent_nix(fake_nix: Path, monkeypatch: pytest.MonkeyPatch) -> None:
++    """A fake `nix` for the builds on the agents. The prefetch would
++    call it too and has its own test."""
++    del fake_nix
++
++    async def no_prefetch(*_args: object, **_kwargs: object) -> None:
++        return None
++
++    monkeypatch.setattr("nixbot.agents.daemon.prefetch_flake_inputs", no_prefetch)
++
++
++async def build_outcome(pool: asyncpg.Pool, build_id: int) -> tuple[str, str | None]:
++    row = await pool.fetchrow(
++        "SELECT status, error FROM builds WHERE id = $1", build_id
++    )
++    return row["status"], row["error"]
++
++
++def use_agents(orchestrator: Orchestrator, agents: AgentPool, tmp_path: Path) -> None:
++    """What bootstrap wires up when the config has agents."""
++    orchestrator.agents = agents
++    orchestrator.eval_runner = RemoteEvalRunner(agents)
++    orchestrator.executor = RemoteBuildExecutor(
++        FairScheduler(4), BuildSettings(log_dir=tmp_path / "logs"), agents
++    )
++
++
++@pytest.mark.usefixtures("agent_nix")
++async def test_a_build_runs_on_an_agent(
++    pool: asyncpg.Pool, make_env: EnvFactory, upstream: Path, tmp_path: Path
++) -> None:
++    """With agents the service evaluates and builds nothing itself."""
++    local = FakeEvalRunner([])
++    remote = FakeEvalRunner([mk_job("a"), mk_job("b")])
++    sha = add_commit(upstream, "agent")
++    orchestrator, _, project = await make_env(local, FakeExecutor(), "agent")
++    gcroots: list[str] = []
++
++    async def register_gcroot(_dir: Path, _project: str, attr: str, _out: str) -> None:
++        gcroots.append(attr)
++
++    orchestrator.register_gcroot = register_gcroot
++    async with (
++        running_pool() as agents,
++        running_agent(agents, tmp_path / "agent", eval_runner=remote),
++    ):
++        use_agents(orchestrator, agents, tmp_path)
++        build = await orchestrator.handle_change_event(
++            ChangeEvent(repo=project, branch="main", commit_sha=sha)
++        )
++        assert build is not None
++        assert await build_outcome(pool, build.id_) == (BuildStatus.SUCCEEDED, None)
++        assert await attribute_statuses(pool, build.id_) == {
++            "a": "succeeded",
++            "b": "succeeded",
++        }
++        assert (local.calls, remote.calls) == (0, 1)
++        # The outputs are not on this host: nothing to root here.
++        assert gcroots == []
++        # The run is over: the agent is free again.
++        await wait_until(lambda: [a.runs for a in agents.agents()] == [0])
++        assert not any((tmp_path / "agent" / "runs").iterdir())
++
++
++@pytest.mark.usefixtures("agent_nix")
++async def test_a_build_moves_to_another_agent_when_its_agent_is_lost(
++    pool: asyncpg.Pool, make_env: EnvFactory, upstream: Path, tmp_path: Path
++) -> None:
++    lost = FakeEvalRunner([mk_job("a")], block=asyncio.Event())
++    other = FakeEvalRunner([mk_job("a"), mk_job("b")])
++    sha = add_commit(upstream, "lost")
++    orchestrator, reporter, project = await make_env(
++        FakeEvalRunner([]), FakeExecutor(), "lost"
++    )
++    async with (
++        running_pool() as agents,
++        running_agent(agents, tmp_path / "one", "agent-1", eval_runner=lost) as first,
++    ):
++        use_agents(orchestrator, agents, tmp_path)
++        run = asyncio.create_task(
++            orchestrator.handle_change_event(
++                ChangeEvent(repo=project, branch="main", commit_sha=sha)
++            )
++        )
++        await wait_started(lost.started, run)
++        async with running_agent(
++            agents, tmp_path / "two", "agent-2", eval_runner=other
++        ):
++            first.cancel()
++            build = await run
++        assert build is not None
++        assert await build_outcome(pool, build.id_) == (BuildStatus.SUCCEEDED, None)
++        assert await attribute_statuses(pool, build.id_) == {
++            "a": "succeeded",
++            "b": "succeeded",
++        }
++        assert (lost.calls, other.calls) == (1, 1)
++        finished = [e for e in reporter.events if e[0] == "finished"]
++        assert [e[2] for e in finished] == [BuildStatus.SUCCEEDED]
++
++
++@pytest.mark.usefixtures("agent_nix")
++async def test_a_build_fails_when_every_attempt_loses_its_agent(
++    pool: asyncpg.Pool, make_env: EnvFactory, upstream: Path, tmp_path: Path
++) -> None:
++    sha = add_commit(upstream, "gone")
++    orchestrator, _, project = await make_env(
++        FakeEvalRunner([]), FakeExecutor(), "gone"
++    )
++    async with running_pool(run_attempts=2) as agents:
++        use_agents(orchestrator, agents, tmp_path)
++        run = asyncio.create_task(
++            orchestrator.handle_change_event(
++                ChangeEvent(repo=project, branch="main", commit_sha=sha)
++            )
++        )
++        for attempt in (1, 2):
++            runner = FakeEvalRunner([mk_job("a")], block=asyncio.Event())
++            async with running_agent(
++                agents, tmp_path / f"agent-{attempt}", eval_runner=runner
++            ) as agent:
++                await wait_started(runner.started, run)
++                agent.cancel()
++                await wait_until(lambda: agents.agents() == [])
++        build = await run
++        assert build is not None
++        row = await pool.fetchrow(
++            "SELECT status, error FROM builds WHERE id = $1", build.id_
++        )
++        assert row["status"] == BuildStatus.FAILED
++        assert "lost the agent of the run 2 times" in row["error"]
+diff --git a/nixbot/nixbot/tests/test_races.py b/nixbot/nixbot/tests/test_races.py
+index f20b8b8..286d4af 100644
+--- a/nixbot/nixbot/tests/test_races.py
++++ b/nixbot/nixbot/tests/test_races.py
+@@ -32,6 +32,7 @@ async def test_cancel_during_retry_window(tmp_path: Path) -> None:
+     attempts = 0
+ 
+     async def fake_run_once(  # noqa: PLR0913
++        build_key: object,
+         job: object,
+         log_writer: object,
+         cwd: object,
+diff --git a/nixbot/nixbot/web/app.py b/nixbot/nixbot/web/app.py
+index 4341b50..d54602e 100644
+--- a/nixbot/nixbot/web/app.py
++++ b/nixbot/nixbot/web/app.py
+@@ -65,6 +65,7 @@ from .templating import STATIC_DIR, CachedStaticFiles, make_env, repo_path
+ from .workload_routes import create_workload_identity_router
+ 
+ if TYPE_CHECKING:
++    from ..agents.pool import AgentPool  # noqa: TID252
+     from ..api_tokens import ApiTokenStore  # noqa: TID252
+     from ..auth import AuthzConfig, SessionSigner  # noqa: TID252
+     from ..forge_pr import ForgePrClient  # noqa: TID252
+@@ -888,12 +889,13 @@ following. See docs/CLI.md in the nixbot repository.
+ """
+ 
+ 
+-def create_app(
++def create_app(  # noqa: PLR0913
+     pool: asyncpg.Pool,
+     state_dir: Path | None = None,
+     log_registry: LogRegistry | None = None,
+     task_tokens: TaskTokens | None = None,
+     identity_issuer: IdentityIssuer | None = None,
++    agents: AgentPool | None = None,
+ ) -> FastAPI:
+     broker = EventBroker(pool)
+ 
+@@ -933,7 +935,7 @@ def create_app(
+     app.state.log_registry = registry
+     app.include_router(create_log_router(ctx, registry), include_in_schema=False)
+     app.include_router(create_log_api_router(ctx, registry))
+-    app.include_router(create_metrics_router(pool), include_in_schema=False)
++    app.include_router(create_metrics_router(pool, agents), include_in_schema=False)
+     if state_dir is not None:
+         app.include_router(
+             create_state_router(state_dir, task_tokens or TaskTokens()),
+diff --git a/nixbot/nixbot/web/metrics.py b/nixbot/nixbot/web/metrics.py
+index 960dba0..ac7d28c 100644
+--- a/nixbot/nixbot/web/metrics.py
++++ b/nixbot/nixbot/web/metrics.py
+@@ -21,6 +21,8 @@ if TYPE_CHECKING:
+ 
+     import asyncpg
+ 
++    from nixbot.agents.pool import AgentPool
++
+ Sample = tuple["Mapping[str, str]", float]
+ 
+ 
+@@ -43,8 +45,34 @@ class _Gauges:
+         self.add(name, help_, [({}, value)])
+ 
+ 
+-async def render_metrics(pool: asyncpg.Pool) -> str:
++def _agent_metrics(g: _Gauges, agents: AgentPool) -> None:
++    connected = agents.agents()
++    g.add(
++        "agent_eval_slots",
++        "Evaluations a connected agent runs at the same time.",
++        [({"agent": a.name}, a.eval_slots) for a in connected],
++    )
++    g.add(
++        "agent_evaluations",
++        "Evaluations that run on an agent.",
++        [({"agent": a.name}, a.evals) for a in connected],
++    )
++    g.add(
++        "agent_runs",
++        "Builds that hold a lease on an agent.",
++        [({"agent": a.name}, a.runs) for a in connected],
++    )
++    g.one(
++        "agent_waiting_runs",
++        "Builds that wait for an agent with a free evaluation slot.",
++        agents.waiting,
++    )
++
++
++async def render_metrics(pool: asyncpg.Pool, agents: AgentPool | None = None) -> str:
+     g = _Gauges()
++    if agents is not None:
++        _agent_metrics(g, agents)
+ 
+     g.add(
+         "builds",
+@@ -169,7 +197,9 @@ async def render_metrics(pool: asyncpg.Pool) -> str:
+ CACHE_TTL = 15.0
+ 
+ 
+-def create_metrics_router(pool: asyncpg.Pool) -> APIRouter:
++def create_metrics_router(
++    pool: asyncpg.Pool, agents: AgentPool | None = None
++) -> APIRouter:
+     router = APIRouter()
+     cached: tuple[float, str] | None = None
+     lock = asyncio.Lock()
+@@ -179,7 +209,7 @@ def create_metrics_router(pool: asyncpg.Pool) -> APIRouter:
+         nonlocal cached
+         async with lock:  # one query burst even under concurrent scrapes
+             if cached is None or time.monotonic() - cached[0] > CACHE_TTL:
+-                cached = (time.monotonic(), await render_metrics(pool))
++                cached = (time.monotonic(), await render_metrics(pool, agents))
+         return PlainTextResponse(
+             cached[1],
+             media_type="text/plain; version=0.0.4",
+diff --git a/nixbot/pyproject.toml b/nixbot/pyproject.toml
+index b3ccc0a..78220d2 100644
+--- a/nixbot/pyproject.toml
++++ b/nixbot/pyproject.toml
+@@ -38,6 +38,7 @@ nixbot-effects = { workspace = true }
+ 
+ [project.scripts]
+ nixbot = "nixbot.main:main"
++nixbot-agent = "nixbot.agents.daemon:main"
+ 
+ 
+ [tool.djlint]
+diff --git a/nixosModules/nixbot-agent.nix b/nixosModules/nixbot-agent.nix
+new file mode 100644
+index 0000000..cf957bc
+--- /dev/null
++++ b/nixosModules/nixbot-agent.nix
+@@ -0,0 +1,249 @@
++{
++  config,
++  pkgs,
++  lib,
++  ...
++}:
++let
++  cfg = config.services.nixbot-agent;
++  inherit (config.services.nixbot) packages;
++
++  stateDirectory = "/var/lib/nixbot-agent";
++
++  agentConfig = (pkgs.formats.json { }).generate "nixbot-agent-config.json" {
++    server_host = cfg.serverHost;
++    server_port = cfg.serverPort;
++    tls =
++      if cfg.tls.certFile == null then
++        null
++      else
++        {
++          cert_file = cfg.tls.certFile;
++          key_file = cfg.tls.keyFile;
++          ca_file = cfg.tls.caFile;
++          server_name = cfg.tls.serverName;
++        };
++    inherit (cfg) name;
++    state_dir = stateDirectory;
++    eval_slots = cfg.evalSlots;
++    eval_command = cfg.evalCommand;
++    eval_worker_count = cfg.evalWorkerCount;
++    eval_max_memory_size = cfg.evalMaxMemorySize;
++    eval_writable_paths = cfg.evalWritablePaths;
++    heartbeat_interval = cfg.heartbeatInterval;
++    heartbeat_timeout = cfg.heartbeatTimeout;
++  };
++in
++{
++  imports = [ ./packages.nix ];
++
++  options.services.nixbot-agent = {
++    enable = lib.mkEnableOption ''
++      the nixbot agent. It evaluates and starts the `nix build` clients
++      for a nixbot service that has {option}`services.nixbot.agents.enable`
++    '';
++
++    serverHost = lib.mkOption {
++      type = lib.types.str;
++      example = "ci.example.org";
++      description = "Host of the nixbot service.";
++    };
++
++    serverPort = lib.mkOption {
++      type = lib.types.port;
++      default = 8011;
++      description = "Port of {option}`services.nixbot.agents.port` on the service.";
++    };
++
++    tls = {
++      certFile = lib.mkOption {
++        type = lib.types.nullOr lib.types.path;
++        default = null;
++        description = ''
++          Certificate of this agent, signed by the CA in
++          {option}`services.nixbot.agents.tls.clientCaFile` of the service.
++          Null is only accepted for a loopback {option}`serverHost`.
++        '';
++      };
++      keyFile = lib.mkOption {
++        type = lib.types.nullOr lib.types.path;
++        default = null;
++        description = "Key of {option}`certFile`.";
++      };
++      caFile = lib.mkOption {
++        type = lib.types.nullOr lib.types.path;
++        default = null;
++        description = "CA that signs the certificate of the service.";
++      };
++      serverName = lib.mkOption {
++        type = lib.types.nullOr lib.types.str;
++        default = null;
++        description = "Name in the certificate of the service, when it is not {option}`serverHost`.";
++      };
++    };
++
++    name = lib.mkOption {
++      type = lib.types.str;
++      default = config.networking.hostName;
++      defaultText = lib.literalExpression "config.networking.hostName";
++      description = "Name of this agent in the logs of the service.";
++    };
++
++    evalSlots = lib.mkOption {
++      type = lib.types.ints.positive;
++      default = 1;
++      description = ''
++        Evaluations that run at the same time on this host. Each one
++        runs {option}`evalWorkerCount` workers of up to
++        {option}`evalMaxMemorySize` MiB each.
++      '';
++    };
++
++    evalCommand = lib.mkOption {
++      type = lib.types.listOf lib.types.str;
++      default = [ "nix-eval-jobs" ];
++      description = ''
++        Evaluator argv prefix, including its own flags. It must accept
++        nix-eval-jobs's flags and print its JSON lines.
++      '';
++    };
++
++    evalWorkerCount = lib.mkOption {
++      type = lib.types.nullOr lib.types.int;
++      default = null;
++      description = "Number of evaluator worker processes; null derives it from the cores and the free memory.";
++    };
++
++    evalMaxMemorySize = lib.mkOption {
++      type = lib.types.int;
++      default = 4096;
++      description = "Maximum memory of one evaluator worker in MiB.";
++    };
++
++    evalWritablePaths = lib.mkOption {
++      type = lib.types.listOf lib.types.path;
++      default = [ ];
++      description = "Directories writable in the evaluation sandbox, for an evaluator with a persistent cache.";
++    };
++
++    heartbeatInterval = lib.mkOption {
++      type = lib.types.numbers.positive;
++      default = 10;
++      description = "Seconds between pings to the service.";
++    };
++
++    heartbeatTimeout = lib.mkOption {
++      type = lib.types.numbers.positive;
++      default = 30;
++      description = ''
++        Seconds without a frame after which the agent gives the
++        connection up, stops what it ran for it and connects again.
++      '';
++    };
++  };
++
++  config = lib.mkIf cfg.enable {
++    assertions = [
++      {
++        assertion =
++          let
++            set = map (file: file != null) [
++              cfg.tls.certFile
++              cfg.tls.keyFile
++              cfg.tls.caFile
++            ];
++          in
++          lib.all lib.id set || !lib.any lib.id set;
++        message = "services.nixbot-agent.tls needs certFile, keyFile and caFile together.";
++      }
++      {
++        assertion =
++          cfg.tls.certFile != null
++          || lib.elem cfg.serverHost [
++            "127.0.0.1"
++            "::1"
++            "localhost"
++          ];
++        message = "services.nixbot-agent needs tls unless serverHost is a loopback address: the agent runs what the service sends.";
++      }
++    ];
++
++    users.users.nixbot-agent = {
++      isSystemUser = true;
++      group = "nixbot-agent";
++      home = stateDirectory;
++    };
++    users.groups.nixbot-agent = { };
++
++    nix.settings.extra-allowed-users = [ "nixbot-agent" ];
++
++    systemd.services.nixbot-agent = {
++      description = "nixbot agent";
++      wantedBy = [ "multi-user.target" ];
++      after = [ "network-online.target" ];
++      wants = [ "network-online.target" ];
++
++      path = [
++        pkgs.gitMinimal
++        pkgs.openssh
++        pkgs.bash
++        pkgs.coreutils
++        pkgs.bubblewrap
++        packages.nix-eval-jobs
++        packages.nix-eval-jobs.nix
++        config.nix.package
++      ];
++
++      environment.HOME = stateDirectory;
++
++      serviceConfig = {
++        ExecStart = "${lib.getExe' packages.nixbot "nixbot-agent"} --config ${agentConfig}";
++        User = "nixbot-agent";
++        Group = "nixbot-agent";
++        StateDirectory = "nixbot-agent";
++        StateDirectoryMode = "0700";
++        WorkingDirectory = stateDirectory;
++        Restart = "always";
++        RestartSec = 5;
++        # Evaluators and nix clients are children of the agent: none of
++        # them may outlive it.
++        KillMode = "control-group";
++        TimeoutStopSec = 60;
++
++        # The same sandbox as nixbot.service: the agent runs the same
++        # evaluator in the same bwrap sandbox. See the comments there.
++        NoNewPrivileges = true;
++        ProtectSystem = "strict";
++        ProtectHome = true;
++        PrivateTmp = true;
++        PrivateDevices = true;
++        Delegate = "memory";
++        ProtectControlGroups = false;
++        ProtectKernelModules = true;
++        ProtectKernelTunables = false;
++        ProtectKernelLogs = false;
++        ProtectClock = true;
++        ProtectProc = "default";
++        RestrictRealtime = true;
++        RestrictSUIDSGID = true;
++        LockPersonality = true;
++        CapabilityBoundingSet = "";
++        RestrictAddressFamilies = [
++          "AF_UNIX"
++          "AF_INET"
++          "AF_INET6"
++        ];
++        RestrictNamespaces = "user mnt pid net ipc uts cgroup";
++        SystemCallArchitectures = "native";
++        SystemCallFilter = [
++          "@system-service"
++          "@mount"
++          "unshare"
++          "setns"
++          "sethostname"
++        ];
++        ReadWritePaths = cfg.evalWritablePaths;
++      };
++    };
++  };
++}
+diff --git a/nixosModules/nixbot.nix b/nixosModules/nixbot.nix
+index e5e55a7..914f382 100644
+--- a/nixosModules/nixbot.nix
++++ b/nixosModules/nixbot.nix
+@@ -56,6 +56,26 @@ let
+             oidc_audience = cfg.buildStore.oidcAudience;
+             credential_env = cfg.buildStore.credentialEnv;
+           };
++      agents =
++        if !cfg.agents.enable then
++          null
++        else
++          {
++            inherit (cfg.agents) host port;
++            tls =
++              if cfg.agents.tls.certFile == null then
++                null
++              else
++                {
++                  cert_file = cfg.agents.tls.certFile;
++                  key_file = cfg.agents.tls.keyFile;
++                  client_ca_file = cfg.agents.tls.clientCaFile;
++                };
++            client_names = cfg.agents.clientNames;
++            heartbeat_interval = cfg.agents.heartbeatInterval;
++            heartbeat_timeout = cfg.agents.heartbeatTimeout;
++            run_attempts = cfg.agents.runAttempts;
++          };
+       build_stores = lib.mapAttrsToList (repos: store: {
+         inherit (store) url;
+         oidc_audience = store.oidcAudience;
+@@ -310,6 +330,84 @@ in
+       description = "Global cap on concurrent attribute builds. Defaults to the CPU count.";
+     };
+ 
++    agents = {
++      enable = lib.mkEnableOption ''
++        agents. Machines that run `services.nixbot-agent` then evaluate
++        and start the `nix build` clients of every build; this host keeps
++        the queue, the statuses, the logs and the effects. A build waits
++        until an agent has a free evaluation slot, and it starts again on
++        another agent when its agent is lost. {option}`evalConcurrency`,
++        {option}`evalCommand` and the other evaluation options of this
++        host have no effect; the agents have their own. Cannot be
++        combined with {option}`uploaders` or {option}`buildStore.oidcAudience`
++      '';
++
++      host = lib.mkOption {
++        type = lib.types.str;
++        default = "::";
++        description = "Address that the listener for agents binds to.";
++      };
++
++      port = lib.mkOption {
++        type = lib.types.port;
++        default = 8011;
++        description = "Port that the agents connect to.";
++      };
++
++      tls = {
++        certFile = lib.mkOption {
++          type = lib.types.nullOr lib.types.path;
++          default = null;
++          description = ''
++            Certificate of the listener. An agent runs what this service
++            sends, so it checks this certificate. Null is only accepted
++            for a loopback {option}`host`.
++          '';
++        };
++        keyFile = lib.mkOption {
++          type = lib.types.nullOr lib.types.path;
++          default = null;
++          description = "Key of {option}`certFile`.";
++        };
++        clientCaFile = lib.mkOption {
++          type = lib.types.nullOr lib.types.path;
++          default = null;
++          description = "CA that signs the certificates of the agents.";
++        };
++      };
++
++      clientNames = lib.mkOption {
++        type = lib.types.listOf lib.types.str;
++        default = [ ];
++        example = [ "ci-*" ];
++        description = ''
++          Patterns for the common name in an agent's certificate. Empty
++          accepts every certificate that {option}`tls.clientCaFile` signed.
++        '';
++      };
++
++      heartbeatInterval = lib.mkOption {
++        type = lib.types.numbers.positive;
++        default = 10;
++        description = "Seconds between pings to an agent.";
++      };
++
++      heartbeatTimeout = lib.mkOption {
++        type = lib.types.numbers.positive;
++        default = 30;
++        description = ''
++          Seconds without a frame after which an agent counts as lost and
++          its builds start again on another agent.
++        '';
++      };
++
++      runAttempts = lib.mkOption {
++        type = lib.types.ints.positive;
++        default = 3;
++        description = "How often a build starts again after its agent was lost.";
++      };
++    };
++
+     buildStore = {
+       url = lib.mkOption {
+         type = lib.types.nullOr lib.types.str;
+@@ -1128,6 +1226,30 @@ in
+           cfg.database.createLocally -> (cfg.database.url == null && cfg.database.urlFile == null);
+         message = "database.url/database.urlFile are ignored while database.createLocally is enabled; disable it to use a remote database.";
+       }
++      {
++        assertion =
++          let
++            tls = cfg.agents.tls;
++            set = map (file: file != null) [
++              tls.certFile
++              tls.keyFile
++              tls.clientCaFile
++            ];
++          in
++          !cfg.agents.enable || lib.all lib.id set || !lib.any lib.id set;
++        message = "services.nixbot.agents.tls needs certFile, keyFile and clientCaFile together.";
++      }
++      {
++        assertion =
++          !cfg.agents.enable
++          || cfg.agents.tls.certFile != null
++          || lib.elem cfg.agents.host [
++            "127.0.0.1"
++            "::1"
++            "localhost"
++          ];
++        message = "services.nixbot.agents needs tls unless agents.host is a loopback address: an agent runs what the service sends.";
++      }
+     ];
+ 
+     users.users.nixbot = {

@@ -101,6 +101,7 @@
   buildbarn = import ./buildbarn.nix { inherit pkgs; };
   nix-builds = import ./nix-builds.nix { inherit pkgs self; };
   nix-farm = import ./nix-farm.nix { inherit pkgs inputs; };
+  nixbot-agents = import ./nixbot-agents.nix { inherit pkgs inputs; };
   forgejo = import ./forgejo.nix { inherit pkgs inputs; };
   cephfs = import ./cephfs.nix {
     inherit pkgs;

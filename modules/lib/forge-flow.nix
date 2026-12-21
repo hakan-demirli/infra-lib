@@ -6,11 +6,7 @@
   update,
 }:
 let
-  source = pkgs.applyPatches {
-    name = "nixbot-source";
-    src = nixbot;
-    patches = [ ./patches/nixbot-flake-update-fast-forward-only.patch ];
-  };
+  source = import ./nixbot-source.nix { inherit nixbot; } pkgs;
   effects = import "${source}/herculesCI/effects-lib.nix" { inherit pkgs; };
 
   # automatic merges the lock update once its checks pass; manual leaves it for review.
