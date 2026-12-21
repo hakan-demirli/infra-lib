@@ -603,10 +603,11 @@ in
             settings = {
               metadata_dir = "${storageState}/meta";
               data_dir = cfg.storage.dataDirectory;
-              # Without these, a host that loses power can lose its metadata.
+              # A crash damages LMDB unless it syncs each write, and that sync holds
+              # the full farm at the speed of one disk. SQLite stays intact and syncs
+              # only at a checkpoint.
+              db_engine = "sqlite";
               metadata_fsync = true;
-              data_fsync = true;
-              metadata_auto_snapshot_interval = "6h";
               replication_factor = lib.min 3 (lib.length cfg.storageHosts);
               rpc_bind_addr = "[::]:${toString ports.storage.rpc}";
               rpc_public_addr = "${self}:${toString ports.storage.rpc}";
