@@ -416,6 +416,15 @@ in
         default = fromInventory 30 farm.retention_days;
         description = "Days after which the cache drops a closure that nothing published again.";
       };
+      upstreamKeyNames = mkOption {
+        type = types.listOf types.str;
+        default = [ "cache.nixos.org-1" ];
+        description = ''
+          Names of the keys of the caches that every reader of this cache
+          also substitutes from. A path with a signature of such a key stays
+          out of this cache, because the cache of that key serves it.
+        '';
+      };
     };
 
     rescheduleRetries = mkOption {
@@ -591,7 +600,11 @@ in
                   "ci-*"
                 ];
             niks3 = {
-              inherit (config.services.niks3) package;
+              package = import ../../lib/niks3-client.nix { inherit (inputs) niks3; } pkgs;
+              pushFlags = lib.concatMap (name: [
+                "--skip-signed-by"
+                name
+              ]) cfg.cache.upstreamKeyNames;
               url = "http://${address cfg.schedulerHost}:${toString ports.cacheIndex}";
               tokenFile = credential "nix-grpc-daemon" "cache-token";
               inherit (cfg) cacheUrl;

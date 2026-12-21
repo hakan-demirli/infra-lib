@@ -350,6 +350,9 @@ pkgs.testers.runNixOSTest {
           assert "--role builder " in command and "--max-jobs 2 " in command, command
           assert worker1.succeed("systemctl show -p Slice --value nix-grpc-daemon.service").strip() == "builds.slice"
 
+      with subtest("a builder leaves the paths of an upstream cache out of the farm cache"):
+          assert "--skip-signed-by cache.nixos.org-1" in command, command
+
       with subtest("a build from the scheduler host runs on a builder and comes back from the cache"):
           ran_on = build("first")
           assert len(ran_on) == 1 and ran_on <= worker_ids, f"{ran_on} is not a builder of {worker_ids}"

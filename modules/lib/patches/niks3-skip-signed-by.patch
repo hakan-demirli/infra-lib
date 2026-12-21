@@ -1,0 +1,303 @@
+diff --git a/client/client.go b/client/client.go
+index 951ede0..64c2575 100644
+--- a/client/client.go
++++ b/client/client.go
+@@ -36,6 +36,7 @@ type Client struct {
+ 	Retry                   RetryConfig                    // Retry configuration for HTTP requests
+ 	storeDir                string                         // Cached Nix store directory (e.g., "/nix/store")
+ 	VerifyS3Integrity       bool                           // Enable S3 integrity checking when creating pending closures
++	SkipSignedBy            []string                       // Names of the keys whose signature marks a path as served by an upstream cache
+ 	GCPollInterval          time.Duration                  // How often RunGarbageCollection polls (0 = default)
+ 	DebugHTTP               bool                           // Enable HTTP request/response debug logging
+ 	S3RateLimiter           *ratelimit.AdaptiveRateLimiter // Rate limiter for S3 presigned URL uploads
+diff --git a/client/nixstore.go b/client/nixstore.go
+index 507acc1..9acf65c 100644
+--- a/client/nixstore.go
++++ b/client/nixstore.go
+@@ -214,6 +214,18 @@ type PathInfo struct {
+ 	CA         *ContentAddress `json:"ca,omitempty"`
+ }
+ 
++// signedBy returns the first of keyNames that a signature of the path
++// carries, or "".
++func (p *PathInfo) signedBy(keyNames []string) string {
++	for _, signature := range p.Signatures {
++		if name, _, found := strings.Cut(signature, ":"); found && slices.Contains(keyNames, name) {
++			return name
++		}
++	}
++
++	return ""
++}
++
+ // GetPathInfoRecursive queries Nix for path info including all dependencies.
+ func GetPathInfoRecursive(ctx context.Context, storePaths []string, nixEnv []string) (map[string]*PathInfo, error) {
+ 	// The kernel limits the size of a command line.
+diff --git a/client/streampush.go b/client/streampush.go
+index e3e9804..bf4e0bd 100644
+--- a/client/streampush.go
++++ b/client/streampush.go
+@@ -24,6 +24,7 @@ const (
+ 	streamStatusError = "error"
+ 
+ 	streamSkippedMaxNarSize = "max-nar-size"
++	streamSkippedUpstream   = "upstream"
+ )
+ 
+ type StreamPushFunc func(ctx context.Context, paths []string) (map[string]PathReport, error)
+@@ -272,8 +273,11 @@ func (s *StreamPusher) answer(ctx context.Context, j streamJob) []StreamResult {
+ 
+ func okResult(id uint64, path string, report PathReport) StreamResult {
+ 	res := StreamResult{ID: id, Path: path, Status: streamStatusOK, Signatures: report.Signatures, OtherBuild: report.OtherBuild}
+-	if report.Skipped != "" {
++	switch {
++	case report.Skipped != "":
+ 		res.Skipped, res.Message = streamSkippedMaxNarSize, report.Skipped
++	case report.Upstream != "":
++		res.Skipped, res.Message = streamSkippedUpstream, "signed by "+report.Upstream
+ 	}
+ 
+ 	return res
+diff --git a/client/upload.go b/client/upload.go
+index 2533916..fd1ff78 100644
+--- a/client/upload.go
++++ b/client/upload.go
+@@ -130,6 +130,12 @@ func PrepareClosures(topLevelPaths []string, pathInfos map[string]*PathInfo, rea
+ 		var references []string
+ 
+ 		for _, ref := range pathInfo.References {
++			// A path that is not pushed has no narinfo in the cache, and
++			// the server refuses a push that references a missing object.
++			if _, pushed := pathInfos[ref]; !pushed {
++				continue
++			}
++
+ 			refHash, err := GetStorePathHash(ref)
+ 			if err != nil {
+ 				return nil, fmt.Errorf("getting reference hash: %w", err)
+@@ -269,6 +275,54 @@ func computeClosureMembership(topLevelPaths []string, pathInfos map[string]*Path
+ 	return closureMembership
+ }
+ 
++// filterUpstreamPaths drops the store paths that carry a signature of one of
++// keyNames: an upstream cache serves them. It returns the top-level paths
++// that are left, pathInfos pruned to the paths they reach without passing
++// through a dropped path, and the key behind each dropped top-level path.
++// What only a dropped path references is dropped too, since the upstream
++// cache serves the closure of its paths.
++func filterUpstreamPaths(topLevelPaths []string, pathInfos map[string]*PathInfo, keyNames []string) ([]string, map[string]*PathInfo, map[string]string) {
++	if len(keyNames) == 0 {
++		return topLevelPaths, pathInfos, nil
++	}
++
++	prunedInfos := make(map[string]*PathInfo)
++
++	var visit func(string)
++
++	visit = func(path string) {
++		info, ok := pathInfos[path]
++		if !ok || prunedInfos[path] != nil || info.signedBy(keyNames) != "" {
++			return
++		}
++
++		prunedInfos[path] = info
++
++		for _, ref := range info.References {
++			visit(ref)
++		}
++	}
++
++	kept := make([]string, 0, len(topLevelPaths))
++	upstream := map[string]string{}
++
++	for _, topLevelPath := range topLevelPaths {
++		if info, ok := pathInfos[topLevelPath]; ok {
++			if keyName := info.signedBy(keyNames); keyName != "" {
++				upstream[topLevelPath] = keyName
++
++				continue
++			}
++		}
++
++		kept = append(kept, topLevelPath)
++
++		visit(topLevelPath)
++	}
++
++	return kept, prunedInfos, upstream
++}
++
+ // skippedUploads counts store paths (and their uncompressed NAR bytes)
+ // dropped by filterOversizedClosures.
+ type skippedUploads struct {
+@@ -398,6 +452,9 @@ type PathReport struct {
+ 	OtherBuild string
+ 	// Skipped tells why the size limit kept the path out of the cache.
+ 	Skipped string
++	// Upstream is the key whose signature kept the path out of the cache:
++	// an upstream cache serves it.
++	Upstream string
+ }
+ 
+ // SignAndUploadNarinfos signs narinfos and realisations on the server and
+@@ -652,14 +709,32 @@ func (c *Client) pushPathsOnce(ctx context.Context, args []string) ([]string, ma
+ 
+ 	slog.Debug("Found paths in closure", "count", len(pathInfos))
+ 
+-	// Collect all closure paths to return to the caller. This includes paths
+-	// from closures skipped by the size filter below, so callers (e.g. the
+-	// hook queue) treat them as handled instead of retrying forever.
++	// Collect all closure paths to return to the caller. This includes
++	// upstream paths and paths from closures skipped by the size filter
++	// below, so callers (e.g. the hook queue) treat them as handled instead
++	// of retrying forever.
+ 	closurePaths := make([]string, 0, len(pathInfos))
+ 	for storePath := range pathInfos {
+ 		closurePaths = append(closurePaths, storePath)
+ 	}
+ 
++	// Drop upstream paths before any work is done for them.
++	var upstream map[string]string
++
++	resolvedPaths, pathInfos, upstream = filterUpstreamPaths(resolvedPaths, pathInfos, c.SkipSignedBy)
++
++	for p, keyName := range upstream {
++		reports[p] = PathReport{Upstream: keyName}
++	}
++
++	if dropped := len(closurePaths) - len(pathInfos); dropped > 0 {
++		slog.Info(fmt.Sprintf("Skipping %d paths that an upstream cache serves", dropped))
++	}
++
++	if len(resolvedPaths) == 0 {
++		return closurePaths, report(), nil
++	}
++
+ 	// Skip closures containing paths larger than the server's max NAR size.
+ 	var maxNarSize uint64
+ 
+diff --git a/cmd/niks3/main.go b/cmd/niks3/main.go
+index d69de69..14ede06 100644
+--- a/cmd/niks3/main.go
++++ b/cmd/niks3/main.go
+@@ -9,6 +9,7 @@ import (
+ 	"log/slog"
+ 	"os"
+ 	"os/signal"
++	"strings"
+ 	"syscall"
+ 	"text/tabwriter"
+ 	"time"
+@@ -49,7 +50,8 @@ func printPushHelp() {
+ 	fmt.Fprintln(os.Stderr, "        Read store paths line by line from stdin and push them as they")
+ 	fmt.Fprintln(os.Stderr, "        arrive. Writes one JSON line per path to stdout:")
+ 	fmt.Fprintln(os.Stderr, `        {"path":"...","status":"ok"|"error","message":"...","signatures":["..."]}`)
+-	fmt.Fprintln(os.Stderr, `        "skipped":"max-nar-size" next to "ok" means the path is not in the cache.`)
++	fmt.Fprintln(os.Stderr, `        "skipped":"max-nar-size" or "upstream" next to "ok" means the path is`)
++	fmt.Fprintln(os.Stderr, `        not in the cache.`)
+ 	fmt.Fprintln(os.Stderr, `        "other_build":"sha256:..." next to "ok" means the cache serves another`)
+ 	fmt.Fprintln(os.Stderr, `        build of the path, with this NAR hash.`)
+ 	fmt.Fprintln(os.Stderr, `        A line {"paths":[...]} is pushed as one unit.`)
+@@ -69,6 +71,12 @@ func printPushHelp() {
+ 	fmt.Fprintln(os.Stderr, "        Maximum concurrent uploads (default: 30)")
+ 	fmt.Fprintln(os.Stderr, "  --verify-s3-integrity")
+ 	fmt.Fprintln(os.Stderr, "        Verify that objects in database actually exist in S3 before skipping upload")
++	fmt.Fprintln(os.Stderr, "  --skip-signed-by key-name")
++	fmt.Fprintln(os.Stderr, "        Do not upload paths that carry a signature of this key, e.g.")
++	fmt.Fprintln(os.Stderr, "        cache.nixos.org-1, nor what only they reference: the cache of that key")
++	fmt.Fprintln(os.Stderr, "        serves them. Narinfos keep their references to such paths, so every")
++	fmt.Fprintln(os.Stderr, "        user of this cache needs that cache as a substituter too.")
++	fmt.Fprintln(os.Stderr, "        Can be repeated")
+ 	fmt.Fprintln(os.Stderr, cmdutil.TLSHelp)
+ 	fmt.Fprintln(os.Stderr, "  --debug")
+ 	fmt.Fprintln(os.Stderr, "        Enable debug logging (includes HTTP requests/responses)")
+@@ -76,6 +84,25 @@ func printPushHelp() {
+ 	fmt.Fprintln(os.Stderr, "        Show this help message")
+ }
+ 
++// keyNamesFlag implements flag.Value for a repeatable flag that takes the
++// name of a signing key.
++type keyNamesFlag []string
++
++func (k *keyNamesFlag) String() string {
++	return strings.Join(*k, ", ")
++}
++
++func (k *keyNamesFlag) Set(value string) error {
++	// A public key or a signature is name:base64. Its name alone is wanted.
++	if value == "" || strings.Contains(value, ":") {
++		return fmt.Errorf("%q is not a key name such as cache.nixos.org-1", value)
++	}
++
++	*k = append(*k, value)
++
++	return nil
++}
++
+ func printGcHelp() {
+ 	fmt.Fprintln(os.Stderr, "Usage: niks3 gc [flags]")
+ 	fmt.Fprintln(os.Stderr, "\nRun garbage collection on old closures and failed uploads.")
+@@ -123,6 +150,11 @@ func run() error {
+ 		batchSize := pushCmd.Int("batch-size", client.DefaultStreamBatchSize, "Max paths per push with --stdin")
+ 		parallelPushes := pushCmd.Int("parallel-pushes", client.DefaultStreamParallel, "Concurrent pushes with --stdin")
+ 		retryTimeout := pushCmd.Duration("retry-timeout", 0, "Keep retrying a failing request for this long")
++
++		var skipSignedBy keyNamesFlag
++
++		pushCmd.Var(&skipSignedBy, "skip-signed-by", "Do not upload paths signed by this key (can be repeated)")
++
+ 		tf := cmdutil.AddTLSFlags(pushCmd)
+ 
+ 		ts, err := cmdutil.ParseCommand(pushCmd, cf, tf, os.Args[2:], printPushHelp)
+@@ -137,7 +169,7 @@ func run() error {
+ 				return errors.New("--stdin takes no store path arguments and no --pin")
+ 			}
+ 
+-			return pushStdinCommand(*cf.ServerURL, ts, *maxConcurrent, *parallelPushes, *batchSize, *retryTimeout, *verifyS3Integrity, *cf.Debug, tf)
++			return pushStdinCommand(*cf.ServerURL, ts, *maxConcurrent, *parallelPushes, *batchSize, *retryTimeout, *verifyS3Integrity, skipSignedBy, *cf.Debug, tf)
+ 		}
+ 
+ 		if len(paths) == 0 {
+@@ -148,7 +180,7 @@ func run() error {
+ 			return errors.New("--pin requires exactly one store path")
+ 		}
+ 
+-		return pushCommand(*cf.ServerURL, ts, paths, *maxConcurrent, *retryTimeout, *verifyS3Integrity, *pinName, *cf.Debug, tf)
++		return pushCommand(*cf.ServerURL, ts, paths, *maxConcurrent, *retryTimeout, *verifyS3Integrity, skipSignedBy, *pinName, *cf.Debug, tf)
+ 
+ 	case "gc":
+ 		gcCmd := flag.NewFlagSet("gc", flag.ContinueOnError)
+@@ -211,7 +243,7 @@ func run() error {
+ 	}
+ }
+ 
+-func pushCommand(serverURL string, ts client.TokenSource, paths []string, maxConcurrent int, retryTimeout time.Duration, verifyS3Integrity bool, pinName string, debug bool, tf cmdutil.TLSFlags) error {
++func pushCommand(serverURL string, ts client.TokenSource, paths []string, maxConcurrent int, retryTimeout time.Duration, verifyS3Integrity bool, skipSignedBy []string, pinName string, debug bool, tf cmdutil.TLSFlags) error {
+ 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+ 	defer stop()
+ 
+@@ -226,6 +258,7 @@ func pushCommand(serverURL string, ts client.TokenSource, paths []string, maxCon
+ 
+ 	c.MaxConcurrentNARUploads = maxConcurrent
+ 	c.VerifyS3Integrity = verifyS3Integrity
++	c.SkipSignedBy = skipSignedBy
+ 	c.Retry.Timeout = retryTimeout
+ 
+ 	defer c.WaitRegistrations()
+@@ -252,7 +285,7 @@ func pushCommand(serverURL string, ts client.TokenSource, paths []string, maxCon
+ 	return nil
+ }
+ 
+-func pushStdinCommand(serverURL string, ts client.TokenSource, maxConcurrent, parallel, batchSize int, retryTimeout time.Duration, verifyS3Integrity bool, debug bool, tf cmdutil.TLSFlags) error {
++func pushStdinCommand(serverURL string, ts client.TokenSource, maxConcurrent, parallel, batchSize int, retryTimeout time.Duration, verifyS3Integrity bool, skipSignedBy []string, debug bool, tf cmdutil.TLSFlags) error {
+ 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+ 	defer stop()
+ 
+@@ -267,6 +300,7 @@ func pushStdinCommand(serverURL string, ts client.TokenSource, maxConcurrent, pa
+ 
+ 	c.MaxConcurrentNARUploads = maxConcurrent
+ 	c.VerifyS3Integrity = verifyS3Integrity
++	c.SkipSignedBy = skipSignedBy
+ 	c.Retry.Timeout = retryTimeout
+ 
+ 	defer c.WaitRegistrations()
