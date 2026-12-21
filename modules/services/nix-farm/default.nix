@@ -578,6 +578,7 @@ in
 
           nix-grpc-daemon = mkIf node {
             enable = true;
+            package = import ../../lib/nix-grpc-daemon.nix { inherit (inputs) nix-grpc-store; } pkgs;
             listen = "[::]:${toString ports.daemon}";
             idleTimeout = null;
             roles = lib.optional cfg.builder.enable "builder" ++ lib.optional cfg.scheduler.enable "scheduler";
@@ -727,6 +728,10 @@ in
           scheduler = schedulerAddress;
           advertise = "\${NIX_FARM_ADDRESS}:${toString ports.daemon}";
           maxJobs = config.system.nixBuilds.jobs;
+          extraFlags = [
+            "--max-cores"
+            (toString config.system.nixBuilds.maxCores)
+          ];
           minFree = "${toString cfg.builder.minFreeGiB}G";
         };
 

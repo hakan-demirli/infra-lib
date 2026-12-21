@@ -32,6 +32,21 @@ in
         default = lib.max 1 (hardware.logicalCpus host.hardware / cfg.jobs);
       }
     );
+    maxCores = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = lib.max cfg.cores (
+        if host != null && host ? hardware then
+          lib.min (hardware.logicalCpus host.hardware) (cfg.memoryMib / 1024)
+        else
+          cfg.cores
+      );
+      defaultText = lib.literalMD "one CPU for each GiB of `memoryMib`, at most the logical CPUs of the host and at least `cores`";
+      description = ''
+        CPUs that a build of the farm uses while no other build of the farm
+        runs on the host. A compiler process can take a GiB, so more CPUs
+        than GiB of memory make the kernel kill the build.
+      '';
+    };
     memoryMib = lib.mkOption (
       {
         type = lib.types.ints.positive;

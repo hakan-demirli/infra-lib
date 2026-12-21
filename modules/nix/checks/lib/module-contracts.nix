@@ -825,6 +825,8 @@ let
       && nixBuilds.nix.daemonCPUSchedPolicy == "other";
     nix-builds-share-the-logical-cpus-between-the-jobs =
       nixBuilds.nix.settings.max-jobs == 4 && nixBuilds.nix.settings.cores == 5;
+    nix-builds-give-a-lone-build-one-cpu-for-each-gib-of-their-memory =
+      nixBuilds.system.nixBuilds.maxCores == 16;
     nix-farm-scheduler-keeps-the-queue-and-runs-no-builds =
       let
         daemon = nixFarmScheduler.services.nix-grpc-daemon;
@@ -846,6 +848,11 @@ let
       daemon.roles == [ "builder" ]
       && daemon.scheduler == "control:50052"
       && daemon.maxJobs == 3
+      &&
+        daemon.extraFlags == [
+          "--max-cores"
+          "2"
+        ]
       && daemon.minFree == "20G"
       && unit.Slice == "builds.slice"
       && !nixFarmBuilder.services.niks3.enable
