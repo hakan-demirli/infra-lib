@@ -8,32 +8,6 @@
 let
   source = import ./nixbot-source.nix { inherit nixbot; } pkgs;
   effects = import "${source}/herculesCI/effects-lib.nix" { inherit pkgs; };
-  updateNextPullRequest = import ./update-next-pull-request.nix { inherit pkgs; };
-
-  # After a merge the other pull requests cannot fast-forward. One of them
-  # gets the new tip, its checks run again, and its merge starts this effect
-  # for the next one.
-  update-next-pull-request = effects.mkEffect {
-    name = "update-next-pull-request";
-    checkout = true;
-    lock = "update-next-pull-request";
-    secretsMap.token.type = "GitToken";
-    inputs = [
-      pkgs.git
-      pkgs.jq
-    ];
-    effectScript = ''
-      set -euo pipefail
-      origin=$(git remote get-url origin)
-      origin=''${origin%.git}
-      address=''${origin#*://}
-      address=''${address#*@}
-      umask 077
-      readSecretString token .token > token
-      ${lib.getExe updateNextPullRequest} \
-        "''${origin%%://*}://''${address%%/*}/api/v1/repos/''${address#*/}" token unstable
-    '';
-  };
 
   # automatic merges the lock update once its checks pass; manual leaves it for review.
   merge =
@@ -48,8 +22,6 @@ let
 in
 {
   onPush.default.outputs.effects = lib.optionalAttrs (primaryRepo.branch == "unstable") {
-    inherit update-next-pull-request;
-
     promote-main = effects.mkEffect {
       name = "promote-main";
       checkout = true;
@@ -92,13 +64,6 @@ in
           done
       '';
     };
-  };
-
-  # A pull request that failed its checks after it got the tip starts no merge.
-  # The others wait at most an hour for this run.
-  onSchedule.update-next-pull-request = {
-    when.minute = 30;
-    outputs.effects = { inherit update-next-pull-request; };
   };
 
   onSchedule.update-flake-inputs = {

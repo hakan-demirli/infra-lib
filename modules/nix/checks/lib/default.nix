@@ -102,8 +102,8 @@
   nix-builds = import ./nix-builds.nix { inherit pkgs self; };
   nix-farm = import ./nix-farm.nix { inherit pkgs inputs; };
   nixbot-agents = import ./nixbot-agents.nix { inherit pkgs inputs; };
-  forge-flow-queue = import ./forge-flow-queue.nix { inherit pkgs inputs; };
   forgejo = import ./forgejo.nix { inherit pkgs inputs; };
+  forgejo-merge-queue = import ./forgejo-merge-queue.nix { inherit pkgs inputs; };
   cephfs = import ./cephfs.nix {
     inherit pkgs;
     inherit self;
