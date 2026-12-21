@@ -1,0 +1,86 @@
+diff --git a/src/daemon/cpu-share.hh b/src/daemon/cpu-share.hh
+index eefbd54..4a21982 100644
+--- a/src/daemon/cpu-share.hh
++++ b/src/daemon/cpu-share.hh
+@@ -37,10 +37,12 @@ public:
+ 
+         CpuShare & share;
+         unsigned count;
++        unsigned held;
+ 
+-        Grant(CpuShare & share, unsigned count)
++        Grant(CpuShare & share, unsigned count, unsigned held)
+             : share(share)
+             , count(count)
++            , held(held)
+         {
+         }
+ 
+@@ -52,7 +54,7 @@ public:
+ 
+         ~Grant()
+         {
+-            share.give(count);
++            share.give(held);
+         }
+ 
+         [[nodiscard]] auto cores() const -> unsigned
+@@ -66,7 +68,14 @@ public:
+         const absl::MutexLock lock(mutex);
+         auto const count = std::max(least, most - std::min(most, held));
+         held += count;
+-        return {*this, count};
++        return {*this, count, count};
++    }
++
++    // For a build whose work runs elsewhere, as the virtual machines of a
++    // NixOS test do: it leaves the CPUs to the builds that use them.
++    [[nodiscard]] auto none() -> Grant
++    {
++        return {*this, least, 0};
+     }
+ };
+ 
+diff --git a/src/daemon/main.cc b/src/daemon/main.cc
+index d0ae6c4..842d253 100644
+--- a/src/daemon/main.cc
++++ b/src/daemon/main.cc
+@@ -1080,7 +1080,8 @@ public:
+         try {
+             phase.next("build");
+             nixgrpc::Metrics::Held const building(metrics, "build_slot");
+-            auto const share = cpus.take();
++            auto const share =
++                nixcompat::requiredSystemFeatures(localStore, drv).contains("nixos-test") ? cpus.none() : cpus.take();
+             std::optional<nixgrpc::BuildUsage> usage;
+             res = backends.storedBuild(cancelled, localStore, drvPath, mode, limits, share.cores(), log, usage);
+             phase.done();
+diff --git a/tests/builder-test.cc b/tests/builder-test.cc
+index 75a4ac5..58ee62e 100644
+--- a/tests/builder-test.cc
++++ b/tests/builder-test.cc
+@@ -91,6 +91,13 @@ auto aBuildNextToAnotherGetsTheRest() -> bool
+     return second.cores() == 4 && cpus.take().cores() == 28;
+ }
+ 
++auto aNixosTestHoldsNoCpus() -> bool
++{
++    nixgrpc::CpuShare cpus(32, 4);
++    auto const test = cpus.none();
++    return test.cores() == 4 && cpus.take().cores() == 32;
++}
++
+ // Without --max-cores.
+ auto everyBuildGetsNixCores() -> bool
+ {
+@@ -109,6 +116,10 @@ auto run() -> int
+         std::println("FAIL a build does not get the CPUs that the other builds leave, or fewer than nix's cores");
+         return EXIT_FAILURE;
+     }
++    if (!aNixosTestHoldsNoCpus()) {
++        std::println("FAIL a NixOS test keeps CPUs from the builds next to it");
++        return EXIT_FAILURE;
++    }
+     if (!everyBuildGetsNixCores()) {
+         std::println("FAIL a build gets other than nix's cores without --max-cores");
+         return EXIT_FAILURE;

@@ -7,5 +7,6 @@ pkgs:
       ./patches/nix-grpc-store-max-cores.patch
       ./patches/nix-grpc-store-inputs-in-one-call.patch
       ./patches/nix-grpc-store-build-units.patch
+      ./patches/nix-grpc-store-nixos-tests-hold-no-cpus.patch
     ];
   })
