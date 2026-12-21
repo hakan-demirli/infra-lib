@@ -32,9 +32,17 @@ let
       tag,
       seconds ? "0",
       count ? "1",
+      megabytes ? "0",
     }:
     let
       wait = if seconds == "0" then "" else "read -t ''${seconds} wait < /dev/zero; ";
+      # Memory that the kernel cannot give back while the build runs.
+      hold =
+        if megabytes == "0" then
+          ""
+        else
+          "x=xxxxxxxxxxxxxxxx; while [ ''${"$"}{#x} -lt 1048576 ]; do x=$x$x; done; "
+          + "i=0; while [ $i -lt ''${megabytes} ]; do printf %s \"$x\" >> /dev/shm/held; i=$((i + 1)); done; ";
       one =
         index:
         derivation {
@@ -43,7 +51,7 @@ let
           builder = "/bin/sh";
           args = [
             "-c"
-            "''${wait}read id < /proc/sys/kernel/random/boot_id; echo $id > $out"
+            "''${hold}''${wait}read id < /proc/sys/kernel/random/boot_id; echo $id > $out"
           ];
         };
     in
@@ -267,18 +275,19 @@ pkgs.testers.runNixOSTest {
       def boot_id(node):
           return node.succeed("cat /proc/sys/kernel/random/boot_id").strip()
 
-      def build_command(tag, seconds=0, count=1):
+      def build_command(tag, seconds=0, count=1, megabytes=0):
           return (
               f"nix build --store '{store}' --eval-store auto --no-link --print-out-paths"
               f" --file ${job} --argstr tag {tag} --argstr seconds {seconds} --argstr count {count}"
+              f" --argstr megabytes {megabytes}"
           )
 
       def builders_of(outputs):
           control.succeed(f"nix-store --realise {' '.join(outputs)} > /dev/null")
           return {control.succeed(f"cat {output}").strip() for output in outputs}
 
-      def build(tag, seconds=0, count=1):
-          command = build_command(tag, seconds, count)
+      def build(tag, seconds=0, count=1, megabytes=0):
+          command = build_command(tag, seconds, count, megabytes)
           return builders_of(control.succeed(f"{command} 2> /tmp/{tag}.err || {{ cat /tmp/{tag}.err >&2; false; }}").split())
 
       def start_build(tag, seconds):
@@ -360,6 +369,18 @@ pkgs.testers.runNixOSTest {
       with subtest("the build ran in a unit of its own, and its builder knows what it took"):
           usage = "journalctl -u nix-grpc-daemon -o cat | grep -c 'event=build_usage.*result=success' || true"
           assert sum(int(worker.succeed(usage)) for worker in [worker1, worker2, worker3]) >= 1
+
+      with subtest("a build that takes more memory than its unit starts again in a larger one, and its builder keeps what the name needs"):
+          ran_on = build("heavy", megabytes=300)
+          [builder] = [node for node in workers.values() if boot_id(node) in ran_on]
+          usage = "journalctl -u nix-grpc-daemon -o cat | grep 'event=build_usage.*farm-heavy-0'"
+          builder.succeed(f"{usage} | grep 'result=oom-kill memory_limit={256 * 1024**2} '")
+          builder.succeed(f"{usage} | grep 'result=success memory_limit={512 * 1024**2} '")
+          builder.wait_until_succeeds(
+              f"grep -F '\"${pkgs.stdenv.hostPlatform.system}:farm-heavy\":{{\"need\":{512 * 1024**2},'"
+              " /var/cache/nix-grpc-daemon/build-memory.json",
+              timeout=90,
+          )
 
       with subtest("independent builds run on more than one builder"):
           ran_on = build("spread", seconds=10, count=6)

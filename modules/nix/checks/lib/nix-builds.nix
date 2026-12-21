@@ -2,7 +2,9 @@
 let
   inherit (pkgs.stdenv.hostPlatform) system;
   busybox = pkgs.pkgsStatic.busybox;
-  memoryMib = 256;
+  memoryMib = 512;
+  smallUnit = "/run/nix-builds/sockets/256";
+  largeUnit = "/run/nix-builds/sockets/${toString memoryMib}";
 
   build =
     name: script:
@@ -23,6 +25,9 @@ let
   forks = build "forks" "fork() { fork | fork & }; fork; i=0; while [ $i -lt 3000000 ]; do i=$((i + 1)); done; ulimit -u > $out";
   after = build "after" "echo after > $out";
   ownUnit = build "own-unit" "cat /proc/self/cgroup > $out";
+  # Memory that the kernel cannot give back while the build runs.
+  held = name: build name "head -c 300m /dev/zero > /dev/shm/held; sleep 10; echo held > $out";
+  medium = held "medium";
 
   # A client of the build socket: it names its build, then it talks to the Nix daemon.
   relay = pkgs.writeText "relay.py" ''
@@ -30,7 +35,7 @@ let
     import sys
     import threading
 
-    name, path = sys.argv[1], sys.argv[2]
+    name, path, unit_socket = sys.argv[1], sys.argv[2], sys.argv[3]
 
     def pump(source, sink):
         while data := source.recv(65536):
@@ -43,7 +48,7 @@ let
     while True:
         client, _ = server.accept()
         unit = socket.socket(socket.AF_UNIX)
-        unit.connect("/run/nix-builds/socket")
+        unit.connect(unit_socket)
         unit.sendall((name + "\n").encode())
         threading.Thread(target=pump, args=(client, unit), daemon=True).start()
         threading.Thread(target=pump, args=(unit, client), daemon=True).start()
@@ -134,26 +139,52 @@ pkgs.testers.runNixOSTest {
         assert machine.succeed(f"cat {build('${forks}')}").strip() == "128"
         assert machine.succeed(f"cat {build('${after}')}").strip() == "after"
 
-    def on_socket(name, expression):
-        machine.succeed(f"python3 ${relay} {name} /tmp/{name}.sock > /dev/null 2>&1 & echo $! > /tmp/{name}.pid")
+    def start_on_socket(name, expression, socket):
+        machine.succeed(f"python3 ${relay} {name} /tmp/{name}.sock {socket} > /dev/null 2>&1 & echo $! > /tmp/{name}.pid")
         machine.wait_until_succeeds(f"test -S /tmp/{name}.sock")
-        status, output = machine.execute(f"NIX_REMOTE=unix:///tmp/{name}.sock nix-build --no-out-link {expression} 2>&1")
+        machine.succeed(
+            f"(if NIX_REMOTE=unix:///tmp/{name}.sock nix-build --no-out-link {expression} > /tmp/{name}.log 2>&1;"
+            f" then echo 0; else echo 1; fi > /tmp/{name}.status) > /dev/null 2>&1 &"
+        )
+
+    def finish_on_socket(name):
+        machine.wait_until_succeeds(f"test -s /tmp/{name}.status", timeout=120)
         machine.succeed(f"kill $(cat /tmp/{name}.pid)")
         machine.wait_until_succeeds(f"test -e /run/nix-builds/results/{name}")
-        return status, output, json.loads(machine.succeed(f"cat /run/nix-builds/results/{name}"))
+        return (
+            int(machine.succeed(f"cat /tmp/{name}.status")),
+            machine.succeed(f"cat /tmp/{name}.log"),
+            json.loads(machine.succeed(f"cat /run/nix-builds/results/{name}")),
+        )
 
-    with subtest("a build on the build socket runs in a unit of its own, and the unit says what the build took"):
-        status, output, usage = on_socket("own-unit", "${ownUnit}")
+    def on_socket(name, expression, socket):
+        start_on_socket(name, expression, socket)
+        return finish_on_socket(name)
+
+    with subtest("a build on a build socket runs in a unit of its own, and the unit says what the build took"):
+        status, output, usage = on_socket("own-unit", "${ownUnit}", "${smallUnit}")
         assert status == 0, output
         membership = machine.succeed(f"cat {output.splitlines()[-1]}").strip()
-        assert membership.startswith("0::/builds.slice/builds-nix.slice/nix-build@"), membership
+        assert membership.startswith("0::/builds.slice/builds-nix.slice/nix-build-256@"), membership
         assert usage["result"] == "success" and usage["memory_peak"] > 0 and usage["cpu_usec"] > 0, usage
 
-    with subtest("a build on the build socket over the memory limit ends with its unit, and the unit says why"):
+    with subtest("a build over the memory limit of its unit ends with the unit, and the unit says why"):
         run = machine.succeed(invocation)
-        status, output, usage = on_socket("over-the-limit", "${hog}")
-        assert status != 0 and usage["result"] == "oom-kill", (output, usage)
+        status, output, usage = on_socket("over-the-limit", "${medium}", "${smallUnit}")
+        assert status != 0 and usage["result"] == "oom-kill" and usage["memory_limit_hits"] > 0, (output, usage)
         assert machine.succeed(invocation) == run, "the nix daemon restarted"
-        assert machine.succeed("systemctl list-units --all --no-legend 'nix-build@*' | wc -l").strip() == "0"
+        assert machine.succeed("systemctl list-units --all --no-legend 'nix-build-*@*' | wc -l").strip() == "0"
+
+    with subtest("the same build has room in the larger unit"):
+        status, output, usage = on_socket("in-the-limit", "${medium}", "${largeUnit}")
+        assert status == 0 and usage["result"] == "success" and usage["memory_limit_hits"] == 0, (output, usage)
+        assert usage["memory_peak"] > 256 * 1024**2, usage
+
+    with subtest("a build that the kernel ends for the memory of another build was not at its own limit"):
+        start_on_socket("first", "${held "first"}", "${largeUnit}")
+        start_on_socket("second", "${held "second"}", "${largeUnit}")
+        ended = [finish_on_socket(name)[2] for name in ["first", "second"]]
+        evicted = [usage for usage in ended if usage["result"] == "oom-kill"]
+        assert len(evicted) >= 1 and all(usage["memory_limit_hits"] == 0 for usage in ended), ended
   '';
 }

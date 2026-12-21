@@ -11,6 +11,14 @@ let
   spec = if host == null then null else host.nix_builds or null;
   directory = "/run/nix-builds";
 
+  # A unit for each power of two below memoryMib, and one for all of it.
+  unitsMib =
+    let
+      below = mib: lib.optionals (mib < cfg.memoryMib) ([ mib ] ++ below (mib * 2));
+    in
+    below 256 ++ [ cfg.memoryMib ];
+  unitName = unit: "nix-build-${toString unit.memoryMib}";
+
   # The client names its build in the first line. After that line the
   # connection carries the protocol of the Nix daemon.
   startBuild = pkgs.writeShellApplication {
@@ -42,8 +50,10 @@ let
       umask 027
       # A client that is gone does not read its result.
       find ${directory}/results -type f -mmin +10 -delete
-      printf '{"result":"%s","memory_peak":%s,"cpu_usec":%s}\n' \
-        "$SERVICE_RESULT" "$(< "$cgroup/memory.peak")" "$(awk '/^usage_usec /{print $2}' "$cgroup/cpu.stat")" \
+      # The kernel counts for the unit only the times that the limit of the unit left no memory.
+      printf '{"result":"%s","memory_peak":%s,"memory_limit_hits":%s,"cpu_usec":%s}\n' \
+        "$SERVICE_RESULT" "$(< "$cgroup/memory.peak")" "$(awk '/^oom /{print $2}' "$cgroup/memory.events.local")" \
+        "$(awk '/^usage_usec /{print $2}' "$cgroup/cpu.stat")" \
         > ${directory}/results/."$name"
       mv ${directory}/results/."$name" ${directory}/results/"$name"
     '';
@@ -109,28 +119,52 @@ in
         continue.
       '';
     };
-    buildSocket = lib.mkOption {
-      type = lib.types.str;
+    buildUnits = lib.mkOption {
+      type = lib.types.listOf (
+        lib.types.submodule {
+          options = {
+            memoryMib = lib.mkOption { type = lib.types.ints.positive; };
+            socket = lib.mkOption { type = lib.types.str; };
+          };
+        }
+      );
       readOnly = true;
-      default = "${directory}/socket";
+      default = map (mib: {
+        memoryMib = mib;
+        socket = "${directory}/sockets/${toString mib}";
+      }) unitsMib;
       description = ''
-        Socket that gives each connection a Nix daemon in a unit of its own,
-        so the kernel counts and limits one build apart from the others.
-        The client sends a name and a line end first. When the build is
-        over, the file of that name in buildResults says how the unit
-        ended, the most memory it held and the CPU time it took.
+        Sockets that give each connection a Nix daemon in a unit of its own,
+        with the memory that the unit allows, the smallest first: the kernel
+        counts one build apart from the others, and ends it alone when it
+        takes more. The client sends a name and a line end first. When the
+        build is over, the file of that name in buildResults says how the
+        unit ended, the most memory it held, how many times its own limit
+        left it no memory, and the CPU time it took.
+      '';
+    };
+    buildMemoryMib = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = lib.last (
+        [ (lib.head unitsMib) ] ++ lib.filter (mib: mib * cfg.jobs <= cfg.memoryMib) unitsMib
+      );
+      defaultText = lib.literalMD "the largest unit of which `jobs` fit in `memoryMib`";
+      description = ''
+        Memory for a build of the farm with a name that the host did not
+        build before. A build that takes more starts again in the next
+        larger unit, and the host keeps what the builds of each name needed.
       '';
     };
     buildResults = lib.mkOption {
       type = lib.types.str;
       readOnly = true;
       default = "${directory}/results";
-      description = "Directory of the results of the builds on buildSocket.";
+      description = "Directory of the results of the builds on the sockets of buildUnits.";
     };
     buildSocketGroup = lib.mkOption {
       type = lib.types.str;
       default = "root";
-      description = "Group that can use buildSocket. Its members control the Nix store.";
+      description = "Group that can use the sockets of buildUnits. Its members control the Nix store.";
     };
     evaluationMemoryMib = lib.mkOption {
       type = lib.types.nullOr lib.types.ints.positive;
@@ -172,41 +206,51 @@ in
           LimitNPROC = cfg.tasksPerBuild;
           OOMPolicy = "continue";
         };
+      }
+      // lib.listToAttrs (
+        map (
+          unit:
+          lib.nameValuePair "${unitName unit}@" {
+            description = "Nix build %i with ${toString unit.memoryMib} MiB";
+            unitConfig.CollectMode = "inactive-or-failed";
+            inherit (config.systemd.services.nix-daemon) path;
+            environment = removeAttrs config.systemd.services.nix-daemon.environment [ "PATH" ];
+            serviceConfig = {
+              Slice = "builds-nix.slice";
+              ExecStart = "${lib.getExe startBuild} %n";
+              ExecStopPost = "${lib.getExe reportBuild} %n";
+              StandardInput = "socket";
+              StandardOutput = "socket";
+              StandardError = "journal";
+              MemoryMax = "${toString unit.memoryMib}M";
+              MemorySwapMax = 0;
+              TasksMax = cfg.tasksPerBuild;
+              OOMPolicy = "kill";
+            };
+          }
+        ) cfg.buildUnits
+      );
 
-        "nix-build@" = {
-          description = "Nix build %i";
-          unitConfig.CollectMode = "inactive-or-failed";
-          inherit (config.systemd.services.nix-daemon) path;
-          environment = removeAttrs config.systemd.services.nix-daemon.environment [ "PATH" ];
-          serviceConfig = {
-            Slice = "builds-nix.slice";
-            ExecStart = "${lib.getExe startBuild} %i";
-            ExecStopPost = "${lib.getExe reportBuild} %i";
-            StandardInput = "socket";
-            StandardOutput = "socket";
-            StandardError = "journal";
-            MemoryMax = "${toString cfg.memoryMib}M";
-            MemorySwapMax = 0;
-            TasksMax = cfg.tasksPerBuild;
-            OOMPolicy = "kill";
-          };
-        };
-      };
-
-      sockets.nix-build = {
-        description = "Nix daemon for one build";
-        wantedBy = [ "sockets.target" ];
-        socketConfig = {
-          ListenStream = cfg.buildSocket;
-          Accept = true;
-          SocketGroup = cfg.buildSocketGroup;
-          SocketMode = "0660";
-          MaxConnections = 1024;
-        };
-      };
+      sockets = lib.listToAttrs (
+        map (
+          unit:
+          lib.nameValuePair (unitName unit) {
+            description = "Nix daemon for one build with ${toString unit.memoryMib} MiB";
+            wantedBy = [ "sockets.target" ];
+            socketConfig = {
+              ListenStream = unit.socket;
+              Accept = true;
+              SocketGroup = cfg.buildSocketGroup;
+              SocketMode = "0660";
+              MaxConnections = 1024;
+            };
+          }
+        ) cfg.buildUnits
+      );
 
       tmpfiles.rules = [
         "d ${directory} 0755 root root -"
+        "d ${directory}/sockets 0755 root root -"
         "d ${directory}/units 0700 root root -"
         "d ${cfg.buildResults} 2750 root ${cfg.buildSocketGroup} -"
       ];

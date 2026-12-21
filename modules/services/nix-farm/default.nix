@@ -749,10 +749,19 @@ in
           extraFlags = [
             "--max-cores"
             (toString config.system.nixBuilds.maxCores)
+          ]
+          ++ lib.concatMap (unit: [
             "--build-socket"
-            config.system.nixBuilds.buildSocket
+            "${toString unit.memoryMib}M=${unit.socket}"
+          ]) config.system.nixBuilds.buildUnits
+          ++ [
             "--build-results"
             config.system.nixBuilds.buildResults
+            "--build-memory"
+            "${toString config.system.nixBuilds.buildMemoryMib}M"
+            # Where the unit of the daemon keeps its cache.
+            "--build-history"
+            "/var/cache/nix-grpc-daemon/build-memory.json"
           ];
           minFree = "${toString cfg.builder.minFreeGiB}G";
         };
