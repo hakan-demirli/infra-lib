@@ -129,7 +129,8 @@ let
         enable = true;
         jobs = 2;
         cores = 1;
-        memoryMib = 512;
+        memoryMib = 1024;
+        buildMemoryMib = 256;
         evaluationMemoryMib = 768;
       };
 

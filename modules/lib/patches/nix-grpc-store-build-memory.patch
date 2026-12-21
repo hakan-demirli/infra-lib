@@ -146,15 +146,16 @@ index 3076099..12ba285 100644
  };
 diff --git a/src/daemon/build-memory.hh b/src/daemon/build-memory.hh
 new file mode 100644
-index 0000000..3e2a8a0
+index 0000000..e243c69
 --- /dev/null
 +++ b/src/daemon/build-memory.hh
-@@ -0,0 +1,301 @@
+@@ -0,0 +1,312 @@
 +#pragma once
 +// The memory of the builds of one node. A build runs in a unit that allows it
 +// so much, and the units of all running builds together allow no more than the
-+// largest unit does alone: the kernel then ends a build only for what the
-+// build itself takes. A build starts in the smallest unit that was enough for
++// node gives its builds: the kernel then ends a build only for what the build
++// itself takes. The largest unit is smaller than that, so that one build does
++// not keep all others out; a build that needs more goes to another node. A build starts in the smallest unit that was enough for
 +// builds of its name before, and starts again in the next one when the kernel
 +// ends it.
 +
@@ -435,24 +436,34 @@ index 0000000..3e2a8a0
 +    MemoryShare share;
 +    MemoryHistory history;
 +
-+    BuildMemory(std::vector<uint64_t> units, uint64_t unknown, std::filesystem::path file)
++    // `all` is what the builds of the node hold together.
++    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): for one build, then for all.
++    BuildMemory(std::vector<uint64_t> units, uint64_t unknown, uint64_t all, std::filesystem::path file)
 +        : limits(std::move(units))
 +        , unknown(limits.fitting(unknown))
-+        , share(limits.largest())
++        , share(std::max(all, limits.largest()))
 +        , history(std::move(file))
 +    {
 +    }
 +
-+    // What a build of `name` starts with.
-+    [[nodiscard]] auto first(const std::string & name) -> uint64_t
++    // What a build of `name` starts with. Empty: builds of the name need more
++    // than the largest unit allows.
++    [[nodiscard]] auto first(const std::string & name) -> std::optional<uint64_t>
 +    {
-+        return limits.fitting(history.of(name).value_or(unknown));
++        auto const need = history.of(name).value_or(unknown);
++        return need > limits.largest() ? std::nullopt : std::optional(limits.fitting(need));
++    }
++
++    // The kernel ended a build of `name` in the largest unit.
++    void tooLarge(const std::string & name)
++    {
++        history.exceeded(name, limits.largest() + 1);
 +    }
 +};
 +
 +} // namespace nixgrpc
 diff --git a/src/daemon/main.cc b/src/daemon/main.cc
-index 842d253..9820b3f 100644
+index 842d253..650fc82 100644
 --- a/src/daemon/main.cc
 +++ b/src/daemon/main.cc
 @@ -59,6 +59,7 @@
@@ -539,7 +550,7 @@ index 842d253..9820b3f 100644
              phase.done();
              if (usage) {
                  metrics.usage(usage->memoryPeak, usage->cpuSeconds);
-@@ -1092,9 +1114,18 @@ public:
+@@ -1092,9 +1114,19 @@ public:
                      {{"event", "build_usage"},
                       {"drv", std::string(drvPath.to_string())},
                       {"result", usage->result},
@@ -550,32 +561,42 @@ index 842d253..9820b3f 100644
 +            return usage;
 +        };
 +        try {
-+            if (memory) {
-+                buildInUnits(drv, cancelled, phase, log, res, run);
-+            } else {
++            if (!memory) {
 +                run(std::nullopt);
++            } else if (auto const why = buildInUnits(drv, cancelled, phase, log, res, run)) {
++                // Another worker gives one build more memory.
++                return {grpc::StatusCode::UNAVAILABLE, workerName + ": " + *why};
 +            }
          } catch (nix::Error &) {
              if (cancelled()) {
                  throw nixgrpc::CancelledWait("build interrupted");
-@@ -1137,6 +1168,56 @@ public:
+@@ -1137,6 +1169,66 @@ public:
          return grpc::Status::OK;
      }
  
 +    // Runs the build in the smallest unit that was enough for builds of its
-+    // name, and again in the next one each time the kernel ends it.
-+    void buildInUnits(
++    // name, and again in the next one each time the kernel ends it. Says why
++    // when no unit of this worker holds the build.
++    auto buildInUnits(
 +        const nix::BasicDerivation & drv,
 +        const std::function<bool()> & cancelled,
 +        nixgrpc::Metrics::Phase & phase,
 +        const nixgrpc::BuildEventSink & log,
 +        const nix::BuildResult & res,
 +        const std::function<std::optional<nixgrpc::BuildUsage>(std::optional<uint64_t>)> & run)
++        -> std::optional<std::string>
 +    {
 +        constexpr unsigned mebibyte = 20;
 +        // An emulated system takes more than the system of the node.
 +        auto const name = drv.platform + ":" + nix::DrvName(drv.name).name;
-+        for (auto limit = memory->first(name);;) {
++        auto const tooLarge = std::format(
++            "the build needs more than the {} MiB of memory that this worker gives one build",
++            memory->limits.largest() >> mebibyte);
++        auto const first = memory->first(name);
++        if (!first) {
++            return tooLarge;
++        }
++        for (auto limit = *first;;) {
 +            phase.next("memory");
 +            auto const grant = [&] -> std::unique_ptr<nixgrpc::MemoryShare::Grant> {
 +                nixgrpc::Metrics::Held const waiting(metrics, "build_memory");
@@ -588,17 +609,18 @@ index 842d253..9820b3f 100644
 +            }
 +            auto const usage = run(limit);
 +            if (!usage) {
-+                return;
++                return std::nullopt;
 +            }
 +            if (!usage->overItsLimit()) {
 +                if (nixcompat::succeeded(res)) {
 +                    memory->history.took(name, memory->limits.fitting(usage->memoryPeak));
 +                }
-+                return;
++                return std::nullopt;
 +            }
 +            auto const more = memory->limits.above(limit);
 +            if (!more) {
-+                return;
++                memory->tooLarge(name);
++                return tooLarge;
 +            }
 +            memory->history.exceeded(name, *more);
 +            metrics.event("build_memory_again");
@@ -615,7 +637,7 @@ index 842d253..9820b3f 100644
      auto BuildDerivation(
          grpc::ServerContext * context,
          const nix::remote::BuildDerivationRequest * request,
-@@ -1340,6 +1421,18 @@ auto lookupCache() -> std::unique_ptr<nix::AutoDelete>
+@@ -1340,6 +1432,19 @@ auto lookupCache() -> std::unique_ptr<nix::AutoDelete>
      return temporary;
  }
  
@@ -628,13 +650,14 @@ index 842d253..9820b3f 100644
 +    for (auto const & [memory, socket] : options.buildSockets) {
 +        units.push_back(memory);
 +    }
-+    return std::make_unique<nixgrpc::BuildMemory>(std::move(units), options.buildMemory, options.buildHistory);
++    return std::make_unique<nixgrpc::BuildMemory>(
++        std::move(units), options.buildMemory, options.buildMemoryTotal, options.buildHistory);
 +}
 +
  // What the daemon may write, execute, connect to and listen on after startup.
  auto sandboxPolicy(const nixgrpc::Options & options, bool listenFdsEmpty) -> nixgrpc::sandbox::Policy
  {
-@@ -1355,8 +1448,11 @@ auto sandboxPolicy(const nixgrpc::Options & options, bool listenFdsEmpty) -> nix
+@@ -1355,8 +1460,11 @@ auto sandboxPolicy(const nixgrpc::Options & options, bool listenFdsEmpty) -> nix
          policy.writePaths.push_back(CanonicalPath::from(path));
      }
      policy.connectSockets.push_back(CanonicalPath::from(options.socketPath));
@@ -648,7 +671,7 @@ index 842d253..9820b3f 100644
      }
  
      // Only what the daemon binds itself: systemd hands over the main listener.
-@@ -1481,9 +1577,10 @@ try {
+@@ -1481,9 +1589,10 @@ try {
          options.storeUri,
          options.workerName,
          {.socketPath = options.socketPath,
@@ -660,7 +683,7 @@ index 842d253..9820b3f 100644
          metrics,
          idle,
          options.logLevel,
-@@ -1546,6 +1643,7 @@ try {
+@@ -1546,6 +1655,7 @@ try {
      nixgrpc::sdNotify("READY=1");
  
      serve(*server, service, options, idle, coord, metrics);
@@ -698,7 +721,7 @@ index 0dcf7b2..7114684 100644
      {
          inputsCtr->Add({{"state", "local"}}).Increment(static_cast<double>(counted.wanted - counted.fetched));
 diff --git a/src/daemon/options.cc b/src/daemon/options.cc
-index dd11aaf..3511316 100644
+index dd11aaf..274ea8a 100644
 --- a/src/daemon/options.cc
 +++ b/src/daemon/options.cc
 @@ -55,7 +55,7 @@ auto parseLogLevel(std::string_view value) -> LogLevel
@@ -719,7 +742,7 @@ index dd11aaf..3511316 100644
      }
      return *number << shift;
  }
-@@ -237,9 +237,18 @@ auto parseOptions(const std::vector<std::string_view> & args) -> Options
+@@ -237,9 +237,20 @@ auto parseOptions(const std::vector<std::string_view> & args) -> Options
              }
              options.maxJobs = *jobs;
          } else if (arg == "--build-socket") {
@@ -734,12 +757,14 @@ index dd11aaf..3511316 100644
              options.buildResults = next();
 +        } else if (arg == "--build-memory") {
 +            options.buildMemory = parseSize(arg, next());
++        } else if (arg == "--build-memory-total") {
++            options.buildMemoryTotal = parseSize(arg, next());
 +        } else if (arg == "--build-history") {
 +            options.buildHistory = next();
          } else if (arg == "--max-cores") {
              auto cores = parseInt<unsigned>(next());
              if (!cores || *cores < 1) {
-@@ -257,7 +266,7 @@ auto parseOptions(const std::vector<std::string_view> & args) -> Options
+@@ -257,7 +268,7 @@ auto parseOptions(const std::vector<std::string_view> & args) -> Options
          } else if (arg == "--sandbox-write") {
              options.sandboxWrite.emplace_back(next());
          } else if (arg == "--min-free") {
@@ -748,15 +773,16 @@ index dd11aaf..3511316 100644
          } else {
              throw nix::Error("unknown flag '%s'", arg);
          }
-@@ -271,8 +280,12 @@ auto parseOptions(const std::vector<std::string_view> & args) -> Options
+@@ -271,8 +282,13 @@ auto parseOptions(const std::vector<std::string_view> & args) -> Options
      if (!options.schedulerTokenFile.empty() && options.schedulerAddr.starts_with(plaintextScheme)) {
          throw nix::Error("--scheduler-token-file with --scheduler http:// would send the token in clear");
      }
 -    if (options.buildSocket.empty() != options.buildResults.empty()) {
 -        throw nix::Error("--build-socket and --build-results need each other");
 +    if (options.buildSockets.empty() != options.buildResults.empty()
-+        || options.buildSockets.empty() != (options.buildMemory == 0)) {
-+        throw nix::Error("--build-socket, --build-results and --build-memory need each other");
++        || options.buildSockets.empty() != (options.buildMemory == 0)
++        || options.buildSockets.empty() != (options.buildMemoryTotal == 0)) {
++        throw nix::Error("--build-socket, --build-results, --build-memory and --build-memory-total need each other");
 +    }
 +    if (options.buildSockets.empty() && !options.buildHistory.empty()) {
 +        throw nix::Error("--build-history needs --build-socket");
@@ -764,7 +790,7 @@ index dd11aaf..3511316 100644
      if (!options.builder && !options.scheduler) {
          throw nix::Error("--role: need at least one of builder, scheduler");
 diff --git a/src/daemon/options.hh b/src/daemon/options.hh
-index 8970414..d049adf 100644
+index 8970414..75b51c8 100644
 --- a/src/daemon/options.hh
 +++ b/src/daemon/options.hh
 @@ -3,6 +3,7 @@
@@ -775,7 +801,7 @@ index 8970414..d049adf 100644
  #include <memory>
  #include <optional>
  #include <string>
-@@ -23,11 +24,16 @@ struct Options
+@@ -23,11 +24,18 @@ struct Options
      std::string listen = "0.0.0.0:50051";
      std::optional<std::chrono::seconds> idleTimeout;
      std::string socketPath = "/nix/var/nix/daemon-socket/socket";
@@ -790,6 +816,8 @@ index 8970414..d049adf 100644
      std::string buildResults;
 +    // Memory for a build of a name that this worker did not build before.
 +    uint64_t buildMemory = 0;
++    // Memory that the builds of this worker hold together.
++    uint64_t buildMemoryTotal = 0;
 +    // File that keeps what the builds of each name needed. Empty: a restart forgets it.
 +    std::string buildHistory;
      // Store URI for the native bulk RPCs. Defaults to the proxy socket.
@@ -797,10 +825,10 @@ index 8970414..d049adf 100644
      std::string tlsCert;
 diff --git a/tests/build-memory-test.cc b/tests/build-memory-test.cc
 new file mode 100644
-index 0000000..6b2a565
+index 0000000..5938f02
 --- /dev/null
 +++ b/tests/build-memory-test.cc
-@@ -0,0 +1,209 @@
+@@ -0,0 +1,227 @@
 +// A build runs in a unit with a memory limit. The builds of a node together
 +// hold no more than the node gives them, and a build starts in the unit that
 +// builds of its name needed before.
@@ -924,13 +952,27 @@ index 0000000..6b2a565
 +
 +auto aBuildStartsWithWhatItsNameNeeded() -> bool
 +{
-+    BuildMemory memory({small, medium, large}, medium, {});
++    BuildMemory memory({small, medium, large}, medium, 2 * large, {});
 +    if (memory.first("unknown") != medium) {
 +        return false;
 +    }
 +    memory.history.took("light", memory.limits.fitting(mebibyte));
 +    memory.history.exceeded("heavy", large);
 +    return memory.first("light") == small && memory.first("heavy") == large;
++}
++
++// Two builds in the largest unit run at the same time, and a build that the
++// largest unit did not hold is not tried again.
++auto aBuildDoesNotKeepAllOthersOut() -> bool
++{
++    BuildMemory memory({small, large}, small, 2 * large, {});
++    auto const first = memory.share.take(large, never, quiet);
++    auto const second = take(memory.share, large);
++    if (!got(second) || !memory.first("heavy")) {
++        return false;
++    }
++    memory.tooLarge("heavy");
++    return !memory.first("heavy") && memory.first("other") == small;
 +}
 +
 +auto aNeedGoesDownOnlyAfterSomeBuilds() -> bool
@@ -987,6 +1029,10 @@ index 0000000..6b2a565
 +    }
 +    if (!aBuildStartsWithWhatItsNameNeeded()) {
 +        std::println("FAIL a build does not start in the unit that builds of its name needed");
++        return EXIT_FAILURE;
++    }
++    if (!aBuildDoesNotKeepAllOthersOut()) {
++        std::println("FAIL one build keeps all others out, or a worker tries a build again that is too large for it");
 +        return EXIT_FAILURE;
 +    }
 +    if (!aNeedGoesDownOnlyAfterSomeBuilds()) {

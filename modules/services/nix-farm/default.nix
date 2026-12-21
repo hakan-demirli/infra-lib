@@ -759,6 +759,8 @@ in
             config.system.nixBuilds.buildResults
             "--build-memory"
             "${toString config.system.nixBuilds.buildMemoryMib}M"
+            "--build-memory-total"
+            "${toString config.system.nixBuilds.memoryMib}M"
             # Where the unit of the daemon keeps its cache.
             "--build-history"
             "/var/cache/nix-grpc-daemon/build-memory.json"

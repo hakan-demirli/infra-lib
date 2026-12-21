@@ -2,9 +2,9 @@
 let
   inherit (pkgs.stdenv.hostPlatform) system;
   busybox = pkgs.pkgsStatic.busybox;
-  memoryMib = 512;
+  memoryMib = 1024;
   smallUnit = "/run/nix-builds/sockets/256";
-  largeUnit = "/run/nix-builds/sockets/${toString memoryMib}";
+  largeUnit = "/run/nix-builds/sockets/${toString (memoryMib / 2)}";
 
   build =
     name: script:
@@ -19,7 +19,9 @@ let
     '';
 
   placement = build "placement" "cat /proc/self/cgroup > $out; echo $NIX_BUILD_CORES >> $out";
-  hog = build "hog" "dd if=/dev/zero of=/dev/null bs=${toString (2 * memoryMib)}M count=1 && echo done > $out";
+  hog = build "hog" "dd if=/dev/zero of=/dev/null bs=${
+    toString (memoryMib + memoryMib / 4)
+  }M count=1 && echo done > $out";
   neighbour = build "neighbour" "held=$(head -c ${toString (memoryMib / 8)}m /dev/zero | tr '\\0' x); sleep 15; echo neighbour > $out";
   # After the first call the builder starts no process: it has no task left for one.
   forks = build "forks" "fork() { fork | fork & }; fork; i=0; while [ $i -lt 3000000 ]; do i=$((i + 1)); done; ulimit -u > $out";
@@ -181,9 +183,15 @@ pkgs.testers.runNixOSTest {
         assert usage["memory_peak"] > 256 * 1024**2, usage
 
     with subtest("a build that the kernel ends for the memory of another build was not at its own limit"):
-        start_on_socket("first", "${held "first"}", "${largeUnit}")
-        start_on_socket("second", "${held "second"}", "${largeUnit}")
-        ended = [finish_on_socket(name)[2] for name in ["first", "second"]]
+        builds = {
+            "first": "${held "first"}",
+            "second": "${held "second"}",
+            "third": "${held "third"}",
+            "fourth": "${held "fourth"}",
+        }
+        for name, expression in builds.items():
+            start_on_socket(name, expression, "${largeUnit}")
+        ended = [finish_on_socket(name)[2] for name in builds]
         evicted = [usage for usage in ended if usage["result"] == "oom-kill"]
         assert len(evicted) >= 1 and all(usage["memory_limit_hits"] == 0 for usage in ended), ended
   '';

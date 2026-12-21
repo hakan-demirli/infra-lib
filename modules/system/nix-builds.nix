@@ -11,12 +11,14 @@ let
   spec = if host == null then null else host.nix_builds or null;
   directory = "/run/nix-builds";
 
-  # A unit for each power of two below memoryMib, and one for all of it.
+  # A unit for each power of two below half of memoryMib, and one for that
+  # half: one build does not keep all others out.
   unitsMib =
     let
-      below = mib: lib.optionals (mib < cfg.memoryMib) ([ mib ] ++ below (mib * 2));
+      largest = cfg.memoryMib / 2;
+      below = mib: lib.optionals (mib < largest) ([ mib ] ++ below (mib * 2));
     in
-    below 256 ++ [ cfg.memoryMib ];
+    below 256 ++ [ largest ];
   unitName = unit: "nix-build-${toString unit.memoryMib}";
 
   # The client names its build in the first line. After that line the
@@ -153,6 +155,8 @@ in
         Memory for a build of the farm with a name that the host did not
         build before. A build that takes more starts again in the next
         larger unit, and the host keeps what the builds of each name needed.
+        A build that takes more than the largest unit, half of memoryMib,
+        goes to another host.
       '';
     };
     buildResults = lib.mkOption {
