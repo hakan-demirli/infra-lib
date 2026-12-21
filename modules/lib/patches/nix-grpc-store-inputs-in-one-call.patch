@@ -1,0 +1,63 @@
+diff --git a/src/daemon/main.cc b/src/daemon/main.cc
+index a835bdf..b7b630c 100644
+--- a/src/daemon/main.cc
++++ b/src/daemon/main.cc
+@@ -792,14 +792,27 @@ public:
+             auto const local = localStore.queryValidPaths(inputs);
+             counted.fetched = inputs.size() - local.size();
+             auto const before = std::chrono::steady_clock::now();
++            nix::StorePathSet absent;
+             for (const auto & input : inputs) {
+                 roots.addTempRoot(input);
+-                if (local.contains(input)) {
+-                    continue;
++                if (!local.contains(input)) {
++                    absent.insert(input);
++                }
++            }
++            if (!absent.empty()) {
++                try {
++                    nixcompat::ensurePaths(localStore, absent);
++                } catch (nix::Error &) {
++                    for (const auto & input : absent) {
++                        if (!localStore.isValidPath(input)) {
++                            missing = localStore.printStorePath(input);
++                            break;
++                        }
++                    }
++                    throw;
+                 }
+-                missing = localStore.printStorePath(input);
+-                nixcompat::ensurePath(localStore, input);
+-                missing.clear();
++            }
++            for (const auto & input : absent) {
+                 counted.bytes += localStore.queryPathInfo(input)->narSize;
+             }
+             counted.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - before).count();
+diff --git a/src/nix-compat.hh b/src/nix-compat.hh
+index 0daaef3..4aba713 100644
+--- a/src/nix-compat.hh
++++ b/src/nix-compat.hh
+@@ -440,6 +440,21 @@ inline void ensurePath(nix::Store &store, const nix::StorePath &path) {
+ #endif
+ }
+ 
++// Substitute those of `paths` that are not valid. One call, so the store
++// fetches as many at a time as its max-substitution-jobs allows.
++inline void ensurePaths(nix::Store &store, const nix::StorePathSet &paths) {
++  std::vector<nix::DerivedPath> targets;
++  targets.reserve(paths.size());
++  for (const auto &path : paths) {
++    targets.emplace_back(nix::DerivedPath::Opaque{path});
++  }
++#if NIX_COMPAT_HAS_BUILDER
++  store.getBuilder()->buildPaths(targets, nix::bmNormal);
++#else
++  store.buildPaths(targets, nix::bmNormal);
++#endif
++}
++
+ // Replaces a valid path with the copy a substituter of `store` offers.
+ inline void substituteOver(nix::Store &store, const nix::StorePath &path) {
+   const std::vector<nix::DerivedPath> target{nix::DerivedPath::Opaque{path}};

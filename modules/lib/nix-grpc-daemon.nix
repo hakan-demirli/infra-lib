@@ -5,5 +5,6 @@ pkgs:
   (old: {
     patches = (old.patches or [ ]) ++ [
       ./patches/nix-grpc-store-max-cores.patch
+      ./patches/nix-grpc-store-inputs-in-one-call.patch
     ];
   })
