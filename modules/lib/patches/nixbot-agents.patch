@@ -635,10 +635,10 @@ index 0000000..9c5d9f8
 +        return cls.model_validate(data)
 diff --git a/nixbot/nixbot/agents/daemon.py b/nixbot/nixbot/agents/daemon.py
 new file mode 100644
-index 0000000..bb1b744
+index 0000000..95977ab
 --- /dev/null
 +++ b/nixbot/nixbot/agents/daemon.py
-@@ -0,0 +1,548 @@
+@@ -0,0 +1,553 @@
 +"""The agent process.
 +
 +It connects to the service and does what the service asks for a run:
@@ -831,6 +831,11 @@ index 0000000..bb1b744
 +                "protocol": PROTOCOL_VERSION,
 +                "name": config.name,
 +                "eval_slots": config.eval_slots,
++                "eval_workers": configured_eval_workers(
++                    calculate_eval_workers(),
++                    config.eval_worker_count,
++                    config.eval_max_memory_size,
++                ).count,
 +            }
 +        )
 +        async with asyncio.timeout(WELCOME_TIMEOUT):
@@ -1189,10 +1194,10 @@ index 0000000..bb1b744
 +    main()
 diff --git a/nixbot/nixbot/agents/pool.py b/nixbot/nixbot/agents/pool.py
 new file mode 100644
-index 0000000..2a67182
+index 0000000..806138d
 --- /dev/null
 +++ b/nixbot/nixbot/agents/pool.py
-@@ -0,0 +1,587 @@
+@@ -0,0 +1,606 @@
 +"""Service side of the agents: connections, placement and run leases.
 +
 +An agent connects and says how many evaluations it runs at once. A run
@@ -1298,10 +1303,14 @@ index 0000000..2a67182
 +
 +
 +class AgentConnection:
-+    def __init__(self, channel: Channel, name: str, eval_slots: int) -> None:
++    def __init__(
++        self, channel: Channel, name: str, eval_slots: int, eval_workers: int
++    ) -> None:
 +        self.channel = channel
 +        self.name = name
 +        self.eval_slots = eval_slots
++        # Workers of one evaluation there: more of them end it sooner.
++        self.eval_workers = eval_workers
 +        self.evals = 0
 +        self.leases: set[RunLease] = set()
 +        self.lost = False
@@ -1686,7 +1695,13 @@ index 0000000..2a67182
 +                await channel.send({"t": "welcome"})
 +        except (ConnectionLostError, TimeoutError):
 +            return None
-+        return AgentConnection(channel, hello["name"], hello["eval_slots"])
++        workers = hello.get("eval_workers")
++        return AgentConnection(
++            channel,
++            hello["name"],
++            hello["eval_slots"],
++            workers if isinstance(workers, int) else 0,
++        )
 +
 +    async def _accept(
 +        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -1723,7 +1738,8 @@ index 0000000..2a67182
 +
 +    async def _acquire(self) -> AgentConnection:
 +        """An agent with a free evaluation slot; the one with the
-+        fewest runs. Waits until there is one."""
++        fewest runs, then the one with the most workers. Waits until
++        there is one."""
 +        async with self._changed:
 +            self.waiting += 1
 +            try:
@@ -1734,7 +1750,15 @@ index 0000000..2a67182
 +                        if not conn.lost and conn.evals < conn.eval_slots
 +                    ]
 +                    if free:
-+                        conn = min(free, key=lambda c: (len(c.leases), c.evals, c.name))
++                        conn = min(
++                            free,
++                            key=lambda c: (
++                                len(c.leases),
++                                c.evals,
++                                -c.eval_workers,
++                                c.name,
++                            ),
++                        )
 +                        conn.evals += 1
 +                        return conn
 +                    await self._changed.wait()
@@ -3024,10 +3048,10 @@ index 61fa23d..052d078 100644
 +    return tmp_path / "control"
 diff --git a/nixbot/nixbot/tests/test_agents.py b/nixbot/nixbot/tests/test_agents.py
 new file mode 100644
-index 0000000..a96ab58
+index 0000000..9c73401
 --- /dev/null
 +++ b/nixbot/nixbot/tests/test_agents.py
-@@ -0,0 +1,664 @@
+@@ -0,0 +1,677 @@
 +"""Agents: the wire format, the transfer of a commit, placement, and
 +what the service sees when an agent is lost."""
 +
@@ -3554,6 +3578,19 @@ index 0000000..a96ab58
 +        pool.eval_slot(2, REPO, clone, worktree) as second,
 +    ):
 +        assert {first.conn.name, second.conn.name} == {"one", "two"}
++
++
++async def test_a_run_goes_to_the_agent_with_the_most_workers(
++    tmp_path: Path, upstream: Path
++) -> None:
++    clone, worktree = checkout(upstream, tmp_path)
++    async with (
++        running_pool() as pool,
++        running_agent(pool, tmp_path / "a", "a", eval_worker_count=1),
++        running_agent(pool, tmp_path / "b", "b", eval_worker_count=4),
++        pool.eval_slot(1, REPO, clone, worktree) as first,
++    ):
++        assert first.conn.name == "b"
 +
 +
 +async def test_a_run_waits_for_the_first_agent(tmp_path: Path, upstream: Path) -> None:
@@ -4333,7 +4370,7 @@ index 0000000..cf957bc
 +  };
 +}
 diff --git a/nixosModules/nixbot.nix b/nixosModules/nixbot.nix
-index e5e55a7..8a6901c 100644
+index e5e55a7..0bbfb89 100644
 --- a/nixosModules/nixbot.nix
 +++ b/nixosModules/nixbot.nix
 @@ -56,6 +56,26 @@ let
@@ -4363,7 +4400,15 @@ index e5e55a7..8a6901c 100644
        build_stores = lib.mapAttrsToList (repos: store: {
          inherit (store) url;
          oidc_audience = store.oidcAudience;
-@@ -310,6 +330,87 @@ in
+@@ -185,6 +205,7 @@ let
+       allow_unauthenticated_control = cfg.allowUnauthenticatedControl;
+       proxy_auth_header = cfg.proxyAuthHeader;
+       build_max_silent_time = cfg.buildMaxSilentTime;
++      eval_timeout = cfg.evalTimeout;
+       build_timeout = cfg.buildTimeout;
+       http_port = cfg.port;
+       http_unix_socket = if cfg.nginx.enable then webUnixSocket else null;
+@@ -310,6 +331,87 @@ in
        description = "Global cap on concurrent attribute builds. Defaults to the CPU count.";
      };
  
@@ -4451,7 +4496,20 @@ index e5e55a7..8a6901c 100644
      buildStore = {
        url = lib.mkOption {
          type = lib.types.nullOr lib.types.str;
-@@ -1128,6 +1229,32 @@ in
+@@ -432,6 +534,12 @@ in
+       description = "Show stack traces on failed evaluations.";
+     };
+ 
++    evalTimeout = lib.mkOption {
++      type = lib.types.ints.positive;
++      default = 60 * 60;
++      description = "Maximum time in seconds of one evaluation before it is stopped.";
++    };
++
+     buildMaxSilentTime = lib.mkOption {
+       type = lib.types.int;
+       default = 60 * 20;
+@@ -1128,6 +1236,32 @@ in
            cfg.database.createLocally -> (cfg.database.url == null && cfg.database.urlFile == null);
          message = "database.url/database.urlFile are ignored while database.createLocally is enabled; disable it to use a remote database.";
        }
