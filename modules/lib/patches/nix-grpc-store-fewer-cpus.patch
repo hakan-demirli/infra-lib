@@ -1,0 +1,507 @@
+diff --git a/src/daemon/build-memory.hh b/src/daemon/build-memory.hh
+index e243c69..f170d5d 100644
+--- a/src/daemon/build-memory.hh
++++ b/src/daemon/build-memory.hh
+@@ -3,7 +3,9 @@
+ // so much, and the units of all running builds together allow no more than the
+ // node gives its builds: the kernel then ends a build only for what the build
+ // itself takes. The largest unit is smaller than that, so that one build does
+-// not keep all others out; a build that needs more goes to another node. A build starts in the smallest unit that was enough for
++// not keep all others out. A build that the largest unit does not hold starts
++// again there with half the CPUs, because the memory of a build follows its
++// parallel jobs; only with the fewest CPUs does it go to another node. A build starts in the smallest unit that was enough for
+ // builds of its name before, and starts again in the next one when the kernel
+ // ends it.
+ 
+@@ -16,6 +18,7 @@
+ #include <cstdint>
+ #include <deque>
+ #include <filesystem>
++#include <format>
+ #include <functional>
+ #include <memory>
+ #include <optional>
+@@ -172,6 +175,10 @@ private:
+         unsigned smallerRuns = 0;
+         uint64_t smallerNeed = 0;
+         int64_t when = 0; // seconds since the epoch
++        // The most CPUs with which the largest unit holds a build. 0: all.
++        unsigned cores = 0;
++        // The largest unit does not hold a build with the fewest CPUs.
++        bool refused = false;
+     };
+ 
+     // One build with a small need does not make the next one start in a small unit.
+@@ -201,7 +208,11 @@ private:
+         }
+         for (const auto & [name, seen] : said.items()) {
+             if (seen.is_object() && seen.value("need", uint64_t{0}) != 0) {
+-                names[name] = {.need = seen.value("need", uint64_t{0}), .when = seen.value("when", int64_t{0})};
++                names[name] = {
++                    .need = seen.value("need", uint64_t{0}),
++                    .when = seen.value("when", int64_t{0}),
++                    .cores = seen.value("cores", 0U),
++                    .refused = seen.value("refused", false)};
+             }
+         }
+     }
+@@ -230,13 +241,14 @@ public:
+         auto & seen = names[name];
+         seen.when = when;
+         changed = true;
++        seen.refused = false;
+         if (seen.need == 0 || enough >= seen.need) {
+-            seen = {.need = enough, .when = when};
++            seen = {.need = enough, .when = when, .cores = seen.cores};
+             return;
+         }
+         seen.smallerNeed = std::max(seen.smallerNeed, enough);
+         if (++seen.smallerRuns >= patience) {
+-            seen = {.need = seen.smallerNeed, .when = when};
++            seen = {.need = seen.smallerNeed, .when = when, .cores = seen.cores};
+         }
+     }
+ 
+@@ -246,7 +258,32 @@ public:
+         auto const when = seconds();
+         const absl::MutexLock lock(mutex);
+         auto & seen = names[name];
+-        seen = {.need = std::max(seen.need, more), .when = when};
++        seen = {.need = std::max(seen.need, more), .when = when, .cores = seen.cores, .refused = seen.refused};
++        changed = true;
++    }
++
++    // What the node knows about the CPUs of builds of `name` in the largest unit.
++    struct Cpus
++    {
++        unsigned most = 0; // 0: all
++        bool refused = false;
++    };
++
++    [[nodiscard]] auto cpus(const std::string & name) -> Cpus
++    {
++        const absl::MutexLock lock(mutex);
++        auto const found = names.find(name);
++        return found == names.end() ? Cpus{} : Cpus{.most = found->second.cores, .refused = found->second.refused};
++    }
++
++    void cpus(const std::string & name, Cpus known)
++    {
++        auto const when = seconds();
++        const absl::MutexLock lock(mutex);
++        auto & seen = names[name];
++        seen.cores = known.most;
++        seen.refused = known.refused;
++        seen.when = when;
+         changed = true;
+     }
+ 
+@@ -266,7 +303,10 @@ public:
+             auto const oldest = when - std::chrono::duration_cast<std::chrono::seconds>(kept).count();
+             std::erase_if(names, [&](const auto & item) -> bool { return item.second.when < oldest; });
+             for (const auto & [name, seen] : names) {
+-                said.emplace(name, nlohmann::json{{"need", seen.need}, {"when", seen.when}});
++                said.emplace(
++                    name,
++                    nlohmann::json{
++                        {"need", seen.need}, {"when", seen.when}, {"cores", seen.cores}, {"refused", seen.refused}});
+             }
+         }
+         auto const next = std::filesystem::path(file).concat(".new");
+@@ -294,18 +334,87 @@ struct BuildMemory
+     {
+     }
+ 
+-    // What a build of `name` starts with. Empty: builds of the name need more
+-    // than the largest unit allows.
+-    [[nodiscard]] auto first(const std::string & name) -> std::optional<uint64_t>
++    // One run of a build in a unit.
++    struct Ran
+     {
+-        auto const need = history.of(name).value_or(unknown);
+-        return need > limits.largest() ? std::nullopt : std::optional(limits.fitting(need));
+-    }
++        // The kernel ended the build for the memory that the build took.
++        bool overLimit = false;
++        bool succeeded = false;
++        uint64_t peak = 0;
++        // CPUs that the build had.
++        unsigned cores = 0;
++    };
+ 
+-    // The kernel ended a build of `name` in the largest unit.
+-    void tooLarge(const std::string & name)
++    enum class End : uint8_t {
++        done,
++        cancelled,
++        // The largest unit does not hold the build with the fewest CPUs.
++        tooLarge,
++    };
++
++    // Runs a build of `name`: in the smallest unit that was enough for builds
++    // of the name, in the next unit each time the kernel ends it, and in the
++    // largest unit with half the CPUs each time, down to `fewest`.
++    // `run` gets the limit of the unit and the most CPUs (0: all), and gives
++    // nothing when the unit left no word. `waits` hears when the build starts
++    // and stops to wait for its memory. `says` gets what the client reads.
++    [[nodiscard]] auto build(
++        const std::string & name,
++        unsigned fewest,
++        const std::function<bool()> & cancelled,
++        const std::function<void(bool)> & waits,
++        const std::function<std::optional<Ran>(uint64_t, unsigned)> & run,
++        const std::function<void(const std::string &)> & says) -> End
+     {
+-        history.exceeded(name, limits.largest() + 1);
++        constexpr unsigned mebibyte = 20;
++        auto const known = history.cpus(name);
++        if (known.refused) {
++            return End::tooLarge;
++        }
++        auto limit = limits.fitting(history.of(name).value_or(unknown));
++        auto cores = limit == limits.largest() ? known.most : 0;
++        for (;;) {
++            waits(true);
++            auto const grant = share.take(limit, cancelled, [&] -> void {
++                says(std::format("the build waits for {} MiB of memory", limit >> mebibyte));
++            });
++            waits(false);
++            if (!grant) {
++                return End::cancelled;
++            }
++            auto const ran = run(limit, cores);
++            if (!ran) {
++                return End::done;
++            }
++            if (!ran->overLimit) {
++                if (ran->succeeded) {
++                    history.took(name, limits.fitting(ran->peak));
++                }
++                return End::done;
++            }
++            if (auto const more = limits.above(limit)) {
++                history.exceeded(name, *more);
++                says(std::format(
++                    "the build took more than {} MiB of memory, it starts again with {} MiB",
++                    limit >> mebibyte,
++                    *more >> mebibyte));
++                limit = *more;
++                cores = limit == limits.largest() ? known.most : 0;
++                continue;
++            }
++            history.exceeded(name, limit);
++            if (ran->cores <= fewest) {
++                history.cpus(name, {.most = fewest, .refused = true});
++                return End::tooLarge;
++            }
++            cores = std::max(fewest, ran->cores / 2);
++            history.cpus(name, {.most = cores, .refused = false});
++            says(std::format(
++                "the build took more than {} MiB of memory with {} CPUs, it starts again with {} CPUs",
++                limit >> mebibyte,
++                ran->cores,
++                cores));
++        }
+     }
+ };
+ 
+diff --git a/src/daemon/main.cc b/src/daemon/main.cc
+index 2632098..db1b02d 100644
+--- a/src/daemon/main.cc
++++ b/src/daemon/main.cc
+@@ -1111,34 +1111,73 @@ public:
+         }
+         nix::BuildResult res;
+         log({.text = workerName + ": building " + std::string(drvPath.to_string())});
+-        // With `limit`, in a unit that allows the build so many bytes of memory.
+-        auto const run = [&](std::optional<uint64_t> limit) -> std::optional<nixgrpc::BuildUsage> {
++        using Ran = nixgrpc::BuildMemory::Ran;
++        // With `limit`, in a unit that allows the build so many bytes of
++        // memory. With `most`, with no more CPUs than that.
++        auto const run = [&](std::optional<uint64_t> limit, unsigned most) -> std::optional<Ran> {
+             phase.next("build");
+             nixgrpc::Metrics::Held const building(metrics, "build_slot");
+             auto const share =
+                 nixcompat::requiredSystemFeatures(localStore, drv).contains("nixos-test") ? cpus.none() : cpus.take();
++            auto const cores = most == 0 ? share.cores() : std::min(share.cores(), most);
+             std::optional<nixgrpc::BuildUsage> usage;
+-            res = backends.storedBuild(cancelled, localStore, drvPath, mode, limits, share.cores(), limit, log, usage);
++            res = backends.storedBuild(cancelled, localStore, drvPath, mode, limits, cores, limit, log, usage);
+             phase.done();
+-            if (usage) {
+-                metrics.usage(usage->memoryPeak, usage->cpuSeconds);
+-                nixgrpc::logLine(
+-                    nixgrpc::LogLevel::info,
+-                    {{"event", "build_usage"},
+-                     {"drv", std::string(drvPath.to_string())},
+-                     {"result", usage->result},
+-                     {"memory_limit", std::to_string(limit.value_or(0))},
+-                     {"memory_peak", std::to_string(usage->memoryPeak)},
+-                     {"cpu_s", std::format("{:.2f}", usage->cpuSeconds)}});
++            if (!usage) {
++                return std::nullopt;
+             }
+-            return usage;
++            metrics.usage(usage->memoryPeak, usage->cpuSeconds);
++            nixgrpc::logLine(
++                nixgrpc::LogLevel::info,
++                {{"event", "build_usage"},
++                 {"drv", std::string(drvPath.to_string())},
++                 {"result", usage->result},
++                 {"memory_limit", std::to_string(limit.value_or(0))},
++                 {"memory_peak", std::to_string(usage->memoryPeak)},
++                 {"cores", std::to_string(cores)},
++                 {"cpu_s", std::format("{:.2f}", usage->cpuSeconds)}});
++            return Ran{
++                .overLimit = usage->overItsLimit(),
++                .succeeded = nixcompat::succeeded(res),
++                .peak = usage->memoryPeak,
++                .cores = cores};
+         };
+         try {
+             if (!memory) {
+-                run(std::nullopt);
+-            } else if (auto const why = buildInUnits(drv, cancelled, phase, log, res, run)) {
+-                // Another worker gives one build more memory.
+-                return {grpc::StatusCode::UNAVAILABLE, workerName + ": " + *why};
++                run(std::nullopt, 0);
++            } else {
++                using End = nixgrpc::BuildMemory::End;
++                std::unique_ptr<nixgrpc::Metrics::Held> waiting;
++                auto const end = memory->build(
++                    // An emulated system takes more than the system of the node.
++                    drv.platform + ":" + nix::DrvName(drv.name).name,
++                    nixcompat::buildCores(),
++                    cancelled,
++                    [&](bool waits) -> void {
++                        if (waits) {
++                            phase.next("memory");
++                            waiting = std::make_unique<nixgrpc::Metrics::Held>(metrics, "build_memory");
++                        } else {
++                            waiting.reset();
++                        }
++                    },
++                    [&](uint64_t limit, unsigned most) -> std::optional<Ran> {
++                        auto const ran = run(limit, most);
++                        if (ran && ran->overLimit) {
++                            metrics.event("build_memory_again");
++                        }
++                        return ran;
++                    },
++                    [&](const std::string & text) -> void { log({.text = workerName + ": " + text}); });
++                if (end == End::cancelled) {
++                    throw nixgrpc::CancelledWait("build interrupted");
++                }
++                if (end == End::tooLarge) {
++                    // Another worker gives one build more memory.
++                    return {
++                        grpc::StatusCode::UNAVAILABLE,
++                        workerName + ": the build needs more memory than this worker gives one build, also with the fewest CPUs"};
++                }
+             }
+         } catch (nix::Error &) {
+             if (cancelled()) {
+@@ -1182,66 +1221,6 @@ public:
+         return grpc::Status::OK;
+     }
+ 
+-    // Runs the build in the smallest unit that was enough for builds of its
+-    // name, and again in the next one each time the kernel ends it. Says why
+-    // when no unit of this worker holds the build.
+-    auto buildInUnits(
+-        const nix::BasicDerivation & drv,
+-        const std::function<bool()> & cancelled,
+-        nixgrpc::Metrics::Phase & phase,
+-        const nixgrpc::BuildEventSink & log,
+-        const nix::BuildResult & res,
+-        const std::function<std::optional<nixgrpc::BuildUsage>(std::optional<uint64_t>)> & run)
+-        -> std::optional<std::string>
+-    {
+-        constexpr unsigned mebibyte = 20;
+-        // An emulated system takes more than the system of the node.
+-        auto const name = drv.platform + ":" + nix::DrvName(drv.name).name;
+-        auto const tooLarge = std::format(
+-            "the build needs more than the {} MiB of memory that this worker gives one build",
+-            memory->limits.largest() >> mebibyte);
+-        auto const first = memory->first(name);
+-        if (!first) {
+-            return tooLarge;
+-        }
+-        for (auto limit = *first;;) {
+-            phase.next("memory");
+-            auto const grant = [&] -> std::unique_ptr<nixgrpc::MemoryShare::Grant> {
+-                nixgrpc::Metrics::Held const waiting(metrics, "build_memory");
+-                return memory->share.take(limit, cancelled, [&] -> void {
+-                    log({.text = std::format("{}: the build waits for {} MiB of memory", workerName, limit >> mebibyte)});
+-                });
+-            }();
+-            if (!grant) {
+-                throw nixgrpc::CancelledWait("build interrupted");
+-            }
+-            auto const usage = run(limit);
+-            if (!usage) {
+-                return std::nullopt;
+-            }
+-            if (!usage->overItsLimit()) {
+-                if (nixcompat::succeeded(res)) {
+-                    memory->history.took(name, memory->limits.fitting(usage->memoryPeak));
+-                }
+-                return std::nullopt;
+-            }
+-            auto const more = memory->limits.above(limit);
+-            if (!more) {
+-                memory->tooLarge(name);
+-                return tooLarge;
+-            }
+-            memory->history.exceeded(name, *more);
+-            metrics.event("build_memory_again");
+-            log(
+-                {.text = std::format(
+-                     "{}: the build took more than {} MiB of memory, it starts again with {} MiB",
+-                     workerName,
+-                     limit >> mebibyte,
+-                     *more >> mebibyte)});
+-            limit = *more;
+-        }
+-    }
+-
+     auto BuildDerivation(
+         grpc::ServerContext * context,
+         const nix::remote::BuildDerivationRequest * request,
+diff --git a/tests/build-memory-test.cc b/tests/build-memory-test.cc
+index 5938f02..b0a3a51 100644
+--- a/tests/build-memory-test.cc
++++ b/tests/build-memory-test.cc
+@@ -10,7 +10,9 @@
+ #include <future>
+ #include <memory>
+ #include <print>
++#include <algorithm>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ #include <nix/util/file-system.hh>
+@@ -122,26 +124,98 @@ auto aBuildThatStopsLeavesItsPlace() -> bool
+ auto aBuildStartsWithWhatItsNameNeeded() -> bool
+ {
+     BuildMemory memory({small, medium, large}, medium, 2 * large, {});
+-    if (memory.first("unknown") != medium) {
++    auto const starts = [&](const std::string & name) -> uint64_t {
++        uint64_t first = 0;
++        (void) memory.build(
++            name,
++            1,
++            never,
++            [](bool) -> void {},
++            [&](uint64_t limit, unsigned) -> std::optional<BuildMemory::Ran> {
++                first = limit;
++                return std::nullopt;
++            },
++            [](const std::string &) -> void {});
++        return first;
++    };
++    if (starts("unknown") != medium) {
+         return false;
+     }
+     memory.history.took("light", memory.limits.fitting(mebibyte));
+     memory.history.exceeded("heavy", large);
+-    return memory.first("light") == small && memory.first("heavy") == large;
++    return starts("light") == small && starts("heavy") == large;
+ }
+ 
+-// Two builds in the largest unit run at the same time, and a build that the
+-// largest unit did not hold is not tried again.
++// Two builds in the largest unit run at the same time.
+ auto aBuildDoesNotKeepAllOthersOut() -> bool
+ {
+     BuildMemory memory({small, large}, small, 2 * large, {});
+     auto const first = memory.share.take(large, never, quiet);
+     auto const second = take(memory.share, large);
+-    if (!got(second) || !memory.first("heavy")) {
++    return got(second);
++}
++
++struct Tried
++{
++    uint64_t limit;
++    unsigned cores;
++    auto operator==(const Tried &) const -> bool = default;
++};
++
++// A build whose memory follows its CPUs: it holds `each` for every CPU.
++auto triesOf(BuildMemory & memory, const std::string & name, unsigned all, unsigned fewest, uint64_t each)
++    -> std::pair<BuildMemory::End, std::vector<Tried>>
++{
++    std::vector<Tried> tries;
++    auto const end = memory.build(
++        name,
++        fewest,
++        never,
++        [](bool) -> void {},
++        [&](uint64_t limit, unsigned most) -> std::optional<BuildMemory::Ran> {
++            auto const cores = most == 0 ? all : std::min(all, most);
++            tries.push_back({.limit = limit, .cores = cores});
++            auto const needs = each * cores;
++            return BuildMemory::Ran{
++                .overLimit = needs > limit, .succeeded = needs <= limit, .peak = std::min(needs, limit), .cores = cores};
++        },
++        [](const std::string &) -> void {});
++    return {end, tries};
++}
++
++// The largest unit does not hold the build with all CPUs: it gets half of
++// them each time, and the next build of the name starts with what worked.
++auto aBuildThatIsTooLargeGetsFewerCpus() -> bool
++{
++    constexpr unsigned all = 32;
++    constexpr unsigned fewest = 4;
++    constexpr uint64_t each = 100 * mebibyte;
++    BuildMemory memory({small, medium, large}, medium, 2 * large, {});
++    using Tries = std::vector<Tried>;
++    auto const [end, tries] = triesOf(memory, "heavy", all, fewest, each);
++    if (end != BuildMemory::End::done
++        || tries != Tries{{medium, all}, {large, all}, {large, 16}, {large, 8}}) {
+         return false;
+     }
+-    memory.tooLarge("heavy");
+-    return !memory.first("heavy") && memory.first("other") == small;
++    auto const [next, again] = triesOf(memory, "heavy", all, fewest, each);
++    return next == BuildMemory::End::done && again == Tries{{large, 8}};
++}
++
++// The largest unit does not hold the build with the fewest CPUs: it goes to
++// another node, and the node does not try a build of the name again.
++auto aBuildThatNoUnitHoldsIsNotTriedAgain() -> bool
++{
++    constexpr unsigned all = 8;
++    constexpr unsigned fewest = 4;
++    constexpr uint64_t each = 400 * mebibyte;
++    BuildMemory memory({small, large}, small, 2 * large, {});
++    using Tries = std::vector<Tried>;
++    auto const [end, tries] = triesOf(memory, "huge", all, fewest, each);
++    if (end != BuildMemory::End::tooLarge || tries != Tries{{small, all}, {large, all}, {large, fewest}}) {
++        return false;
++    }
++    auto const [next, again] = triesOf(memory, "huge", all, fewest, each);
++    return next == BuildMemory::End::tooLarge && again.empty();
+ }
+ 
+ auto aNeedGoesDownOnlyAfterSomeBuilds() -> bool
+@@ -201,7 +275,15 @@ auto run() -> int
+         return EXIT_FAILURE;
+     }
+     if (!aBuildDoesNotKeepAllOthersOut()) {
+-        std::println("FAIL one build keeps all others out, or a worker tries a build again that is too large for it");
++        std::println("FAIL one build keeps all others out");
++        return EXIT_FAILURE;
++    }
++    if (!aBuildThatIsTooLargeGetsFewerCpus()) {
++        std::println("FAIL a build that the largest unit does not hold does not get fewer CPUs, or the node forgets how many");
++        return EXIT_FAILURE;
++    }
++    if (!aBuildThatNoUnitHoldsIsNotTriedAgain()) {
++        std::println("FAIL a build that no unit holds with the fewest CPUs does not go to another node");
+         return EXIT_FAILURE;
+     }
+     if (!aNeedGoesDownOnlyAfterSomeBuilds()) {

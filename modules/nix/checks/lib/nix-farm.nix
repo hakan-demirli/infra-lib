@@ -389,7 +389,7 @@ pkgs.testers.runNixOSTest {
           builder.succeed(f"{usage} | grep 'result=oom-kill memory_limit={256 * 1024**2} '")
           builder.succeed(f"{usage} | grep 'result=success memory_limit={512 * 1024**2} '")
           builder.wait_until_succeeds(
-              f"grep -F '\"${pkgs.stdenv.hostPlatform.system}:farm-heavy\":{{\"need\":{512 * 1024**2},'"
+              f"grep -E '\"${pkgs.stdenv.hostPlatform.system}:farm-heavy\":[{{][^}}]*\"need\":{512 * 1024**2},'"
               " /var/cache/nix-grpc-daemon/build-memory.json",
               timeout=90,
           )

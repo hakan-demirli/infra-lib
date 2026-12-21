@@ -10,5 +10,6 @@ pkgs:
       ./patches/nix-grpc-store-nixos-tests-hold-no-cpus.patch
       ./patches/nix-grpc-store-build-memory.patch
       ./patches/nix-grpc-store-keep-long-builds.patch
+      ./patches/nix-grpc-store-fewer-cpus.patch
     ];
   })
