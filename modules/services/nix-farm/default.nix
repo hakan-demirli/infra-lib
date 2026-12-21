@@ -145,6 +145,9 @@ let
       if lib.elem name cfg.storageHosts then cfg.storage.sizeGiB * 1024 * 1024 * 1024 else null;
   }) members;
 
+  # Status of a run that did its work without a member that does not answer.
+  memberAbsent = 75;
+
   convergeStorage = pkgs.writeShellApplication {
     name = "nix-farm-storage-converge";
     runtimeInputs = [
@@ -163,19 +166,22 @@ let
           -H "Authorization: Bearer $GARAGE_ADMIN_TOKEN" -H "Content-Type: application/json" "$@"
       }
       node_id() {
-        api "http://$1:${toString ports.storage.admin}/v2/GetNodeInfo?node=self" \
-          | jq -er '.success | to_entries[0].value.nodeId'
+        api "$1/v2/GetNodeInfo?node=self" | jq -er '.success | to_entries[0].value.nodeId'
       }
 
       desired='[]'
+      absent=0
       while read -r name node capacity; do
-        if ! id="$(node_id "$node")"; then
-          echo "nix-farm-storage-setup: $name does not answer; it joins at a later run" >&2
-          continue
-        fi
-        if [[ $name != ${lib.escapeShellArg cfg.name} ]]; then
+        # The name of this host can be without an address early in the boot.
+        if [[ $name == ${lib.escapeShellArg cfg.name} ]]; then
+          id="$(node_id "$local_api")"
+        elif id="$(node_id "http://$node:${toString ports.storage.admin}")"; then
           api -X POST "$local_api/v2/ConnectClusterNodes" \
             -d "$(jq -nc --arg peer "$id@$node:${toString ports.storage.rpc}" '[$peer]')" > /dev/null
+        else
+          echo "nix-farm-storage-setup: $name does not answer; it joins at a later run" >&2
+          absent=$((absent + 1))
+          continue
         fi
         desired="$(jq -c --arg id "$id" --arg zone "$name" --argjson capacity "$capacity" \
           '. + [{id: $id, zone: $zone, capacity: $capacity, tags: [$zone]}]' <<< "$desired")"
@@ -212,15 +218,25 @@ let
         api -X POST "$local_api/v2/AddBucketAlias" \
           -d "$(jq -nc --arg bucket "$bucket_id" '{bucketId: $bucket, globalAlias: "localhost"}')" > /dev/null
       fi
+
+      if ((absent > 0)); then
+        exit ${toString memberAbsent}
+      fi
     '';
   };
 
-  # The first run waits for enough storage hosts to keep an object.
+  # The first run waits for enough storage hosts to keep an object. It does
+  # not wait for the other members: the join service brings them in.
   setupStorage = pkgs.writeShellApplication {
     name = "nix-farm-storage-setup";
     runtimeInputs = [ pkgs.coreutils ];
     text = ''
-      until ${lib.getExe convergeStorage}; do
+      while true; do
+        status=0
+        ${lib.getExe convergeStorage} || status=$?
+        if ((status == 0 || status == ${toString memberAbsent})); then
+          exit 0
+        fi
         if ((SECONDS >= ${toString cfg.storage.setupTimeoutSec})); then
           echo "nix-farm-storage-setup: the storage is not ready; the next run tries again" >&2
           exit 1
@@ -841,26 +857,29 @@ in
               };
             };
 
+            # It runs again, soon at first and then each ten minutes, until
+            # every member of the farm has its role.
             nix-farm-storage-join = {
-              description = "Join storage hosts that were absent at the last run";
+              description = "Join the members of the farm that did not answer before";
+              wantedBy = [ "multi-user.target" ];
               after = [ "nix-farm-storage-setup.service" ];
+              requires = [ "nix-farm-storage-setup.service" ];
+              unitConfig.StartLimitIntervalSec = 0;
               serviceConfig = {
-                Type = "oneshot";
+                Type = "exec";
                 EnvironmentFile = cfg.storage.environmentFile;
                 LoadCredential = [
                   "access-key:${storageKeyState}/access-key"
                   "secret-key:${storageKeyState}/secret-key"
                 ];
                 ExecStart = lib.getExe convergeStorage;
+                SuccessExitStatus = memberAbsent;
+                RestartForceExitStatus = memberAbsent;
+                Restart = "on-failure";
+                RestartSec = 5;
+                RestartSteps = 8;
+                RestartMaxDelaySec = 600;
               };
-            };
-          };
-
-          timers.nix-farm-storage-join = {
-            wantedBy = [ "timers.target" ];
-            timerConfig = {
-              OnUnitInactiveSec = "10m";
-              OnBootSec = "10m";
             };
           };
         };
