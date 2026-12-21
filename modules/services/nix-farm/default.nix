@@ -23,6 +23,12 @@ let
   schedulerAddress = "${address cfg.schedulerHost}:${toString ports.daemon}";
 
   node = cfg.scheduler.enable || cfg.builder.enable;
+  # An agent evaluates for the CI service of the scheduler host and
+  # gives the builds to the farm.
+  agent = cfg.builder.enable && lib.elem cfg.name cfg.agents.hosts;
+  agentService = cfg.scheduler.enable && cfg.agents.hosts != [ ] && config.services.nixbot.enable;
+  # nix-eval-jobs keeps each worker and itself below this.
+  evaluationWorkerMemoryMib = 4096;
   member = node || cfg.storage.enable;
   members = lib.unique ([ cfg.schedulerHost ] ++ cfg.builderHosts ++ cfg.storageHosts);
 
@@ -226,6 +232,8 @@ let
 in
 {
   imports = [
+    ../nixbot.nix
+    ../nixbot-agent.nix
     inputs.nix-grpc-store.nixosModules.default
     inputs.niks3.nixosModules.niks3
     ../../system/nix-builds.nix
@@ -341,6 +349,21 @@ in
       };
     };
 
+    agents.hosts = mkOption {
+      type = types.listOf types.str;
+      default = fromInventory [ ] (
+        lib.filter (
+          name: (cluster.hosts.${name}.nix_builds.evaluation_memory_mib or null) != null
+        ) farm.builders
+      );
+      description = ''
+        Builders that run a nixbot agent. The nixbot service of the
+        scheduler host then evaluates nothing itself: an agent evaluates
+        each build and gives its derivations to the farm. The memory limit
+        of an agent is system.nixBuilds.evaluationMemoryMib.
+      '';
+    };
+
     storage = {
       enable = mkOption {
         type = types.bool;
@@ -444,6 +467,21 @@ in
             message = "services.cluster-nix-farm.scheduler needs cache.signKeyFile.";
           }
           {
+            assertion = lib.all (name: lib.elem name cfg.builderHosts) cfg.agents.hosts;
+            message = "services.cluster-nix-farm.agents.hosts lists a host that is not a builder.";
+          }
+          {
+            assertion = !agent || config.system.nixBuilds.evaluationMemoryMib != null;
+            message = "services.cluster-nix-farm: an agent needs system.nixBuilds.evaluationMemoryMib, because an evaluation without a limit can take all the memory of the host.";
+          }
+          {
+            assertion =
+              farm == null
+              || !agentService
+              || (config.cluster.services.nix-farm-agents.port or null) == ports.agents;
+            message = "The scheduler host needs the cluster service nix-farm-agents (port ${toString ports.agents}).";
+          }
+          {
             assertion = !cfg.builder.enable || config.system.nixBuilds.enable;
             message = "services.cluster-nix-farm.builder needs system.nixBuilds: a builder without limits can take all the memory of the host.";
           }
@@ -504,6 +542,7 @@ in
           ]
           ++ lib.optional node ports.daemon
           ++ lib.optional cfg.scheduler.enable ports.cacheIndex
+          ++ lib.optional agentService ports.agents
         );
 
         services = {
@@ -802,6 +841,60 @@ in
               OnBootSec = "10m";
             };
           };
+        };
+      })
+
+      (mkIf agent {
+        services.nixbot-agent = {
+          enable = true;
+          inherit (cfg) name;
+          serverHost = address cfg.schedulerHost;
+          serverPort = ports.agents;
+          tls = {
+            certFile = "${runtime}/client.crt";
+            keyFile = "${runtime}/client.key";
+            caFile = "${runtime}/ca.crt";
+          };
+          evalMaxMemorySize = evaluationWorkerMemoryMib;
+          evalWorkerCount = lib.max 1 (
+            config.system.nixBuilds.evaluationMemoryMib / evaluationWorkerMemoryMib - 1
+          );
+        };
+
+        users.users.nixbot-agent.extraGroups = [ group ];
+
+        systemd.services.nixbot-agent = {
+          after = [ "nix-farm-certificates.service" ];
+          requires = [ "nix-farm-certificates.service" ];
+          serviceConfig = {
+            Slice = "builds.slice";
+            MemoryMax = "${toString config.system.nixBuilds.evaluationMemoryMib}M";
+            MemorySwapMax = "${toString config.system.nixBuilds.evaluationMemoryMib}M";
+          };
+        };
+      })
+
+      (mkIf agentService {
+        services.nixbot = {
+          agents = {
+            enable = true;
+            host = "::";
+            port = ports.agents;
+            tls = {
+              certFile = "${runtime}/worker.crt";
+              keyFile = "${runtime}/worker.key";
+              clientCaFile = "${runtime}/ca.crt";
+            };
+            clientNames = [ "ci-*" ];
+          };
+          buildStore.url = cfg.storeUrl;
+        };
+
+        users.users.nixbot.extraGroups = [ group ];
+
+        systemd.services.nixbot = {
+          after = [ "nix-farm-certificates.service" ];
+          requires = [ "nix-farm-certificates.service" ];
         };
       })
     ]

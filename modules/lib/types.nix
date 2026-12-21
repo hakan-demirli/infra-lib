@@ -704,6 +704,15 @@ let
           Slurm does not give this memory to jobs.
         '';
       };
+      evaluation_memory_mib = mkOption {
+        type = nullOr ints.positive;
+        default = null;
+        description = ''
+          Memory that the CI agent on this host cannot exceed when it
+          evaluates. Slurm does not give this memory to jobs. Null: the
+          host runs no agent.
+        '';
+      };
     };
   };
 

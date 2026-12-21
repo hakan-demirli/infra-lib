@@ -43,6 +43,14 @@ in
       }
       // lib.optionalAttrs (spec != null) { default = spec.memory_mib; }
     );
+    evaluationMemoryMib = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = if spec == null then null else spec.evaluation_memory_mib or null;
+      description = ''
+        Memory that the CI agent of the host cannot exceed when it
+        evaluates. Null: the host runs no agent.
+      '';
+    };
   };
 
   imports = [ ./builds-slice.nix ];

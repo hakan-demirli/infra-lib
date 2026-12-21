@@ -403,10 +403,10 @@ index 0000000..34b7865
 +}
 diff --git a/docs/AGENTS.md b/docs/AGENTS.md
 new file mode 100644
-index 0000000..90e835c
+index 0000000..a2f63f5
 --- /dev/null
 +++ b/docs/AGENTS.md
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,117 @@
 +# Agents
 +
 +By default one machine does everything: it receives the webhooks, evaluates,
@@ -437,8 +437,10 @@ index 0000000..90e835c
 +
 +Where the derivations are built is a separate question. With
 +[`buildStore`](../nixosModules/nixbot.nix), the agent hands them to a build
-+farm, and its own machine only runs the evaluator and the build clients. Without
-+it, the agent builds in its own store.
++farm, and its own machine only runs the evaluator and the build clients.
++Without it, the agent builds in its own store. Builds that the evaluation
++itself needs (import-from-derivation) always run in the store of the agent,
++so an evaluation does not depend on the build store.
 +
 +Effects run on the service. They need the secrets of the service, and they
 +evaluate what they need themselves.
@@ -631,10 +633,10 @@ index 0000000..9c5d9f8
 +        return cls.model_validate(data)
 diff --git a/nixbot/nixbot/agents/daemon.py b/nixbot/nixbot/agents/daemon.py
 new file mode 100644
-index 0000000..de2fdda
+index 0000000..4f129c5
 --- /dev/null
 +++ b/nixbot/nixbot/agents/daemon.py
-@@ -0,0 +1,539 @@
+@@ -0,0 +1,535 @@
 +"""The agent process.
 +
 +It connects to the service and does what the service asks for a run:
@@ -1070,10 +1072,6 @@ index 0000000..de2fdda
 +                extra_args=[str(arg) for arg in requested.get("extra_args", [])],
 +                eval_systems=[str(s) for s in requested.get("eval_systems", [])],
 +                legacy_attr_prefix=bool(requested.get("legacy_attr_prefix", False)),
-+                build_store_url=requested.get("build_store_url"),
-+                build_store_credential_env=str(
-+                    requested.get("build_store_credential_env", "NIX_GRPC_TOKEN_FILE")
-+                ),
 +            )
 +            try:
 +                result = await self.agent.eval_runner.run(
@@ -1176,10 +1174,10 @@ index 0000000..de2fdda
 +    main()
 diff --git a/nixbot/nixbot/agents/pool.py b/nixbot/nixbot/agents/pool.py
 new file mode 100644
-index 0000000..a86d2dc
+index 0000000..db50c5b
 --- /dev/null
 +++ b/nixbot/nixbot/agents/pool.py
-@@ -0,0 +1,575 @@
+@@ -0,0 +1,573 @@
 +"""Service side of the agents: connections, placement and run leases.
 +
 +An agent connects and says how many evaluations it runs at once. A run
@@ -1524,8 +1522,6 @@ index 0000000..a86d2dc
 +                "extra_args": settings.extra_args,
 +                "eval_systems": settings.eval_systems,
 +                "legacy_attr_prefix": settings.legacy_attr_prefix,
-+                "build_store_url": settings.build_store_url,
-+                "build_store_credential_env": settings.build_store_credential_env,
 +            },
 +        }
 +        jobs: list[NixEvalJob] = []

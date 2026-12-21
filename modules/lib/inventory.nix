@@ -539,7 +539,12 @@ let
     let
       isNode = elem h.id slurmPartitionHosts;
       reserved = h.system_reserved;
-      buildsMemoryMib = if h.nix_builds == null then 0 else h.nix_builds.memory_mib;
+      buildsMemoryMib =
+        if h.nix_builds == null then
+          0
+        else
+          h.nix_builds.memory_mib
+          + (if h.nix_builds.evaluation_memory_mib == null then 0 else h.nix_builds.evaluation_memory_mib);
     in
     concatLists [
       (optional (
@@ -551,10 +556,10 @@ let
       ) "host '${h.id}' is a Slurm node and must declare system_reserved")
       (optional
         (isNode && reserved != null && reserved.memory_mib + buildsMemoryMib >= h.hardware.ram_mib)
-        "host '${h.id}' system_reserved.memory_mib=${toString reserved.memory_mib} and nix_builds.memory_mib=${toString buildsMemoryMib} leave no part of hardware.ram_mib=${toString h.hardware.ram_mib} to Slurm jobs"
+        "host '${h.id}' system_reserved.memory_mib=${toString reserved.memory_mib} and the memory of nix_builds (${toString buildsMemoryMib} MiB) leave no part of hardware.ram_mib=${toString h.hardware.ram_mib} to Slurm jobs"
       )
       (optional (buildsMemoryMib >= h.hardware.ram_mib)
-        "host '${h.id}' nix_builds.memory_mib=${toString buildsMemoryMib} is not below hardware.ram_mib=${toString h.hardware.ram_mib}"
+        "host '${h.id}' memory of nix_builds (${toString buildsMemoryMib} MiB) is not below hardware.ram_mib=${toString h.hardware.ram_mib}"
       )
     ];
 
@@ -1094,6 +1099,17 @@ let
       (map (hid: "cluster '${c.id}' nix_farm builder '${hid}' needs nix_builds") (
         filter (hid: hosts.${hid}.nix_builds == null) (known farm.builders)
       ))
+      (map
+        (
+          hid:
+          "host '${hid}' declares nix_builds.evaluation_memory_mib, but only a nix_farm builder runs an agent"
+        )
+        (
+          filter (
+            hid: (hosts.${hid}.nix_builds.evaluation_memory_mib or null) != null && !elem hid farm.builders
+          ) members
+        )
+      )
       (map (
         hid:
         "cluster '${c.id}' nix_farm.systems lacks hardware.arch=${hosts.${hid}.hardware.arch} of builder '${hid}'"

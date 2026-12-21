@@ -50,6 +50,23 @@ let
     builtins.genList one (builtins.fromJSON count)
   '';
 
+  # The flake of the repository that the CI service builds.
+  ciFlake = pkgs.writeText "flake.nix" ''
+    {
+      outputs = _: {
+        checks.${pkgs.stdenv.hostPlatform.system}.farm = derivation {
+          name = "ci-on-the-farm";
+          system = "${pkgs.stdenv.hostPlatform.system}";
+          builder = "/bin/sh";
+          args = [
+            "-c"
+            "read id < /proc/sys/kernel/random/boot_id; echo $id > $out"
+          ];
+        };
+      };
+    }
+  '';
+
   common =
     { config, ... }:
     {
@@ -72,10 +89,14 @@ let
           apiTokenFile = apiToken;
           inherit publicKey;
         };
+        agents.hosts = workers;
       };
 
       nix.settings = {
-        experimental-features = [ "nix-command" ];
+        experimental-features = [
+          "nix-command"
+          "flakes"
+        ];
         substituters = lib.mkForce [ config.services.cluster-nix-farm.cacheUrl ];
       };
 
@@ -101,6 +122,7 @@ let
         jobs = 2;
         cores = 1;
         memoryMib = 512;
+        evaluationMemoryMib = 768;
       };
 
       services.cluster-nix-farm = {
@@ -124,14 +146,107 @@ pkgs.testers.runNixOSTest {
   };
 
   nodes = {
-    control = {
-      imports = [ common ];
+    control =
+      { config, ... }:
+      {
+        imports = [ common ];
 
-      services.cluster-nix-farm = {
-        scheduler.enable = true;
-        cache.signKeyFile = pkgs.writeText "nix-farm-test-sign-key" signKey;
+        services = {
+          cluster-nix-farm = {
+            scheduler.enable = true;
+            cache.signKeyFile = pkgs.writeText "nix-farm-test-sign-key" signKey;
+          };
+
+          # The forge and its CI service. The agents on the workers evaluate.
+          forgejo = {
+            enable = true;
+            settings = {
+              server = {
+                HTTP_PORT = 3742;
+                ROOT_URL = "http://localhost:3742/";
+              };
+              security.INSTALL_LOCK = true;
+              webhook.ALLOWED_HOST_LIST = "loopback";
+            };
+            database.type = "sqlite3";
+          };
+
+          nixbot = {
+            enable = true;
+            domain = "localhost";
+            gitea = {
+              enable = true;
+              instanceUrl = "http://localhost:3742";
+              tokenFile = "/var/lib/secrets/forge-token";
+              topic = "nixbot";
+            };
+          };
+        };
+
+        environment.systemPackages = [
+          pkgs.git
+          pkgs.jq
+        ];
+
+        virtualisation.memorySize = lib.mkForce 3072;
+
+        systemd.services.setup-forge = {
+          wantedBy = [ "multi-user.target" ];
+          after = [ "forgejo.service" ];
+          requires = [ "forgejo.service" ];
+          before = [ "nixbot.service" ];
+          requiredBy = [ "nixbot.service" ];
+          path = [
+            config.services.forgejo.package
+            pkgs.bash
+            pkgs.git
+            pkgs.curl
+            pkgs.jq
+            pkgs.coreutils
+            pkgs.util-linux
+          ];
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            Environment = "HOME=/root";
+          };
+          script = ''
+            api=http://localhost:3742/api/v1
+            timeout 60 bash -c "until curl -fs $api/version; do sleep 1; done"
+
+            cd /var/lib/forgejo
+            runuser -u forgejo -- \
+              env FORGEJO_WORK_DIR=/var/lib/forgejo FORGEJO_CUSTOM=/var/lib/forgejo/custom \
+              forgejo admin user create --config /var/lib/forgejo/custom/conf/app.ini \
+              --username forge-admin --password testpassword123 --email admin@example.com \
+              --admin --must-change-password=false
+
+            token=$(curl -fs -X POST -u forge-admin:testpassword123 -H "Content-Type: application/json" \
+              -d '{"name":"nixbot","scopes":["write:repository","write:user","write:organization"]}' \
+              $api/users/forge-admin/tokens | jq -r .sha1)
+            mkdir -p /var/lib/secrets
+            echo "$token" > /var/lib/secrets/forge-token
+            chmod 644 /var/lib/secrets/forge-token
+
+            curl -fs -X POST -H "Authorization: token $token" -H "Content-Type: application/json" \
+              -d '{"name":"ci","private":false,"default_branch":"master"}' $api/user/repos
+            curl -fs -X PUT -H "Authorization: token $token" -H "Content-Type: application/json" \
+              -d '{"topics":["nixbot"]}' $api/repos/forge-admin/ci/topics
+
+            rm -rf /tmp/ci
+            mkdir /tmp/ci
+            cd /tmp/ci
+            git init -b master
+            git config user.name test
+            git config user.email test@example.com
+            cp ${ciFlake} flake.nix
+            git add flake.nix
+            git commit -m initial
+            git remote add origin http://forge-admin:testpassword123@localhost:3742/forge-admin/ci.git
+            git push -u origin master
+          '';
+        };
       };
-    };
   }
   // lib.genAttrs workers (_: worker);
 
@@ -251,6 +366,31 @@ pkgs.testers.runNixOSTest {
               "journalctl -u nix-grpc-daemon -o cat | grep 'event=assigned' | grep -c -- 'farm-shared-0'"
           )
           assert assignments.strip() == "1", assignments
+
+      with subtest("the CI service evaluates on an agent and builds on the farm"):
+          control.wait_for_unit("nixbot.service")
+          sha = control.succeed("git -C /tmp/ci rev-parse master").strip()
+
+          def ci_succeeded(_ignore):
+              out = control.succeed(
+                  f"curl -fs -u forge-admin:testpassword123 http://localhost:3742/api/v1/repos/forge-admin/ci/statuses/{sha}"
+              )
+              done = {status["context"]: status["status"] for status in reversed(json.loads(out))}
+              print(done)
+              return done.get("nixbot/nix-eval") == "success" and done.get("nixbot/nix-build") == "success"
+
+          retry(ci_succeeded, timeout_seconds=600)
+          control.fail("journalctl -u nixbot.service -o cat | grep -q 'starting evaluation'")
+          evaluations = sum(
+              int(node.succeed("journalctl -u nixbot-agent.service -o cat | grep -c 'starting evaluation' || true"))
+              for node in workers.values()
+          )
+          assert evaluations == 1, evaluations
+          output = control.succeed(
+              "nix eval --raw /tmp/ci#checks.${pkgs.stdenv.hostPlatform.system}.farm.outPath"
+          ).strip()
+          control.succeed(f"test ! -e {output}")
+          control.succeed(f"nix path-info --store ${nodes.control.services.cluster-nix-farm.cacheUrl} {output}")
 
       with subtest("a build continues on another builder when its builder is lost"):
           start_build("lost", 45)

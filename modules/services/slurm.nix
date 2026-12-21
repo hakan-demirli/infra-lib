@@ -42,7 +42,18 @@ let
       realMemoryMib =
         node.hardware.ram_mib
         - node.system_reserved.memory_mib
-        - (if node.nix_builds == null then 0 else node.nix_builds.memory_mib);
+        - (
+          if node.nix_builds == null then
+            0
+          else
+            node.nix_builds.memory_mib
+            + (
+              let
+                evaluation = node.nix_builds.evaluation_memory_mib or null;
+              in
+              if evaluation == null then 0 else evaluation
+            )
+        );
       features = node.slurm_features;
       gres = node.slurm_gres;
       weight = node.slurm_weight;
