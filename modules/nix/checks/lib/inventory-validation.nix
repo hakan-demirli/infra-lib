@@ -207,6 +207,49 @@ let
     '';
   };
 
+  hostList = ids: "[ ${lib.concatMapStringsSep " " builtins.toJSON ids} ]";
+
+  nixFarmFiles =
+    {
+      builders ? [
+        "h-build-1"
+        "h-build-2"
+        "h-build-3"
+      ],
+      storage ? builders,
+      limits ? ''
+        nix_builds = {
+          jobs = 2;
+          memory_mib = 4096;
+        };
+      '',
+    }:
+    {
+      "users/inventory-user.nix" = validUser "inventory-user";
+      "deployment-roles/compute-role.nix" = validDeploymentRole "compute-role";
+      "hosts/lab/h-control.nix" = validHost "h-control" "";
+      "hosts/lab/h-build-1.nix" = validHost "h-build-1" limits;
+      "hosts/lab/h-build-2.nix" = validHost "h-build-2" limits;
+      "hosts/lab/h-build-3.nix" = validHost "h-build-3" limits;
+      "clusters/c-farm.nix" = ''
+        {
+          id = "c-farm";
+          ownership = {
+            class = "personal";
+            owner = "inventory-user";
+          };
+          members.hosts = [ "h-control" "h-build-1" "h-build-2" "h-build-3" ];
+          nix_farm = {
+            scheduler = "h-control";
+            builders = ${hostList builders};
+            storage = ${hostList storage};
+            systems = [ "x86_64-linux" ];
+            cache_public_key = "c-farm-1:YjokPW8ICNZ2TDnRq/1KlrS+Y0L8tazVR7z9rg9NNJY=";
+          };
+        }
+      '';
+    };
+
   validHost = id: extra: ''
     {
       id = "${id}";
@@ -1081,6 +1124,49 @@ let
       desc = "the memory limit of one action fits in the memory of every worker";
       expectFail = true;
       files = remoteExecutionFiles 32;
+    };
+
+    nix-farm-accepts-a-scheduler-with-builders-and-three-storage-hosts = {
+      desc = "a cluster declares a Nix build farm";
+      expectFail = false;
+      files = nixFarmFiles { };
+    };
+
+    nix-farm-rejects-a-scheduler-that-builds = {
+      desc = "the scheduler host of a Nix build farm runs no builds";
+      expectFail = true;
+      files = nixFarmFiles {
+        builders = [
+          "h-control"
+          "h-build-1"
+        ];
+        storage = [ "h-build-1" ];
+      };
+    };
+
+    nix-farm-rejects-a-builder-without-limits = {
+      desc = "every builder of a Nix build farm declares nix_builds";
+      expectFail = true;
+      files = nixFarmFiles { limits = ""; };
+    };
+
+    nix-farm-rejects-two-storage-hosts = {
+      desc = "a Nix build farm keeps its cache on one host, or on three and more";
+      expectFail = true;
+      files = nixFarmFiles {
+        storage = [
+          "h-build-1"
+          "h-build-2"
+        ];
+      };
+    };
+
+    nix-farm-rejects-a-storage-host-outside-the-cluster = {
+      desc = "the hosts of a Nix build farm are members of its cluster";
+      expectFail = true;
+      files = nixFarmFiles {
+        storage = [ "h-absent" ];
+      };
     };
 
     orphan-ssh-trust-intent = {

@@ -1064,6 +1064,42 @@ let
       )
     ]);
 
+  clusterNixFarmContract =
+    c:
+    let
+      farm = c.nix_farm;
+      members = effectiveAllClusterHosts.${c.id} or [ ];
+      memberRef =
+        field: hid:
+        optional (
+          !elem hid members
+        ) "cluster '${c.id}' nix_farm.${field} references '${hid}', which is not a member of the cluster";
+      duplicates =
+        field: list:
+        optional (
+          length list != length (unique list)
+        ) "cluster '${c.id}' nix_farm.${field} has duplicate hosts";
+      known = filter (hid: hosts ? ${hid});
+    in
+    optionals (farm != null) (concatLists [
+      (memberRef "scheduler" farm.scheduler)
+      (concatMap (memberRef "builders") farm.builders)
+      (concatMap (memberRef "storage") farm.storage)
+      (duplicates "builders" farm.builders)
+      (duplicates "storage" farm.storage)
+      (optional (elem farm.scheduler farm.builders) "cluster '${c.id}' nix_farm.scheduler '${farm.scheduler}' is also a builder; the scheduler host runs no builds")
+      (optional (length farm.storage == 2)
+        "cluster '${c.id}' nix_farm.storage lists two hosts; the cache then takes no object while one is down. Use one host, or three and more"
+      )
+      (map (hid: "cluster '${c.id}' nix_farm builder '${hid}' needs nix_builds") (
+        filter (hid: hosts.${hid}.nix_builds == null) (known farm.builders)
+      ))
+      (map (
+        hid:
+        "cluster '${c.id}' nix_farm.systems lacks hardware.arch=${hosts.${hid}.hardware.arch} of builder '${hid}'"
+      ) (filter (hid: !elem hosts.${hid}.hardware.arch farm.systems) (known farm.builders)))
+    ]);
+
   hostRemoteExecutionWorkerContract =
     h:
     let
@@ -1353,6 +1389,7 @@ let
     (mapAttrsToList (_: clusterNetworkRefs) explicitClusters)
     (mapAttrsToList (_: clusterFsContract) explicitClusters)
     (mapAttrsToList (_: clusterRemoteExecutionContract) explicitClusters)
+    (mapAttrsToList (_: clusterNixFarmContract) explicitClusters)
     (mapAttrsToList (_: clusterParentRef) explicitClusters)
     (mapAttrsToList (_: clusterProjectRef) explicitClusters)
     (mapAttrsToList (_: networkEgressRefs) networks)

@@ -322,6 +322,49 @@ let
   };
   nixBuilds = evalModuleOn slurmInventory.hosts.hybrid "/modules/system/nix-builds.nix" { };
   nixBuildsUnset = evalModule "/modules/system/nix-builds.nix" { };
+  nixFarmOn =
+    name: extraModule:
+    evalModuleOn null "/modules/services/nix-farm" {
+      imports = [ extraModule ];
+      networking.hostName = name;
+      services.cluster-nix-farm = {
+        schedulerHost = "control";
+        builderHosts = [ "builder" ];
+        storageHosts = [ "builder" ];
+        ca = {
+          certFile = "/run/secrets/nix-farm-ca.crt";
+          keyFile = "/run/secrets/nix-farm-ca.key";
+        };
+        storage.environmentFile = "/run/secrets/nix-farm-storage";
+        cache = {
+          apiTokenFile = "/run/secrets/nix-farm-token";
+          publicKey = "nix-farm-1:YjokPW8ICNZ2TDnRq/1KlrS+Y0L8tazVR7z9rg9NNJY=";
+        };
+      };
+    };
+  nixFarmScheduler = nixFarmOn "control" {
+    services.cluster-nix-farm = {
+      scheduler.enable = true;
+      cache.signKeyFile = "/run/secrets/nix-farm-sign-key";
+    };
+  };
+  nixFarmBuilderLimits = {
+    enable = true;
+    jobs = 3;
+    cores = 2;
+    memoryMib = 4096;
+  };
+  nixFarmBuilder = nixFarmOn "builder" {
+    system.nixBuilds = nixFarmBuilderLimits;
+    services.cluster-nix-farm = {
+      builder.enable = true;
+      storage.enable = true;
+    };
+  };
+  nixFarmBuilderWithoutLimits = nixFarmOn "builder" {
+    services.cluster-nix-farm.builder.enable = true;
+  };
+  nixFarmOutsider = nixFarmOn "outsider" { };
   reverseSsh =
     tailnetOnly:
     evalModule "/modules/services/reverse-ssh-server.nix" {
@@ -782,6 +825,51 @@ let
       && nixBuilds.nix.daemonCPUSchedPolicy == "other";
     nix-builds-share-the-logical-cpus-between-the-jobs =
       nixBuilds.nix.settings.max-jobs == 4 && nixBuilds.nix.settings.cores == 5;
+    nix-farm-scheduler-keeps-the-queue-and-runs-no-builds =
+      let
+        daemon = nixFarmScheduler.services.nix-grpc-daemon;
+      in
+      daemon.roles == [ "scheduler" ]
+      && daemon.scheduler == null
+      && daemon.maxJobs == null
+      && nixFarmScheduler.services.niks3.enable
+      && nixFarmScheduler.services.niks3.s3.endpoint == "127.0.0.1:3900"
+      && nixFarmScheduler.services.niks3.s3.accessKeyFile == "/var/lib/nix-farm-storage-key/access-key"
+      && lib.elem "niks3.service" nixFarmScheduler.systemd.services.nix-farm-storage-key.requiredBy
+      && !nixFarmScheduler.system.nixBuilds.enable
+      && !(nixFarmScheduler.systemd.services ? nix-farm-address);
+    nix-farm-builder-takes-its-slots-from-the-limits-of-the-host =
+      let
+        daemon = nixFarmBuilder.services.nix-grpc-daemon;
+        unit = nixFarmBuilder.systemd.services.nix-grpc-daemon.serviceConfig;
+      in
+      daemon.roles == [ "builder" ]
+      && daemon.scheduler == "control:50052"
+      && daemon.maxJobs == 3
+      && daemon.minFree == "20G"
+      && unit.Slice == "builds.slice"
+      && !nixFarmBuilder.services.niks3.enable
+      && hasFailure "needs system.nixBuilds" nixFarmBuilderWithoutLimits;
+    nix-farm-member-uses-its-own-balancer-and-its-own-storage-node =
+      let
+        farm = nixFarmBuilder.services.cluster-nix-farm;
+        balancer = nixFarmBuilder.services.nix-grpc-farm-lb;
+        storage = nixFarmBuilder.services.garage.settings;
+      in
+      lib.hasPrefix "grpc://localhost:50051?" farm.storeUrl
+      && farm.cacheUrl == "http://localhost:3902"
+      && balancer.listen == "127.0.0.1:50051"
+      && balancer.scheduler == "control:50052"
+      && storage.s3_api.api_bind_addr == "127.0.0.1:3900"
+      && storage.rpc_public_addr == "builder:3901"
+      && storage.replication_factor == 1
+      && nixFarmBuilder.services.nix-grpc-daemon.accessRules != [ ]
+      && nixFarmBuilder.services.nix-grpc-daemon.tls.clientCaFile == "/run/nix-farm/ca.crt";
+    nix-farm-leaves-a-host-outside-the-farm-alone =
+      !nixFarmOutsider.services.nix-grpc-daemon.enable
+      && !nixFarmOutsider.services.nix-grpc-farm-lb.enable
+      && !nixFarmOutsider.services.garage.enable
+      && !nixFarmOutsider.programs.nix-grpc-store.enable;
     nix-builds-leave-a-host-without-limits-alone =
       !nixBuildsUnset.system.nixBuilds.enable
       && !(nixBuildsUnset.systemd.services.nix-daemon.serviceConfig ? MemoryMax)

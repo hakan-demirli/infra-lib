@@ -46,5 +46,14 @@
       url = "github:Mic92/nixbot";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    niks3 = {
+      url = "github:Mic92/niks3";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+    nix-grpc-store = {
+      url = "github:Mic92/nix-grpc-store";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.niks3.follows = "niks3";
+    };
   };
 }

@@ -1508,6 +1508,48 @@ let
     };
   };
 
+  clusterNixFarm = submodule {
+    options = {
+      scheduler = mkOption {
+        type = hostId;
+        description = "Host that keeps the build queue and the index of the cache. It runs no builds.";
+      };
+      builders = mkOption {
+        type = nonEmptyListOf hostId;
+        description = "Hosts that run the builds, within the limits of their nix_builds.";
+      };
+      storage = mkOption {
+        type = nonEmptyListOf hostId;
+        description = ''
+          Hosts that keep the objects of the cache. Each object is on at
+          most three of them. One host, or three and more: with two, the
+          cache takes no object while one is down.
+        '';
+      };
+      storage_size_gib = mkOption {
+        type = ints.positive;
+        default = 64;
+        description = "Space for the objects of the cache on each storage host.";
+      };
+      systems = mkOption {
+        type = nonEmptyListOf str;
+        description = ''
+          Systems that the farm builds for, natively or through emulation.
+          Requests for another system go to the first one.
+        '';
+      };
+      cache_public_key = mkOption {
+        type = str;
+        description = "Public half of the key that signs the cache.";
+      };
+      retention_days = mkOption {
+        type = ints.positive;
+        default = 30;
+        description = "Days after which the cache drops a closure that nothing published again.";
+      };
+    };
+  };
+
   slurmPartition = submodule {
     options = {
       nodes = mkOption {
@@ -1764,6 +1806,11 @@ let
         type = nullOr clusterRemoteExecution;
         default = null;
         description = "Buildbarn remote execution service of the cluster.";
+      };
+      nix_farm = mkOption {
+        type = nullOr clusterNixFarm;
+        default = null;
+        description = "Nix build farm of the cluster.";
       };
       labels = mkOption {
         type = attrsOf str;
