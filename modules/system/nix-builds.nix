@@ -59,6 +59,16 @@ in
       }
       // lib.optionalAttrs (spec != null) { default = spec.memory_mib; }
     );
+    tasksPerBuild = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 16384;
+      description = ''
+        Processes and threads that one build can have. Each build has its
+        own user and the kernel counts for each user, so a build that
+        forks without end stops at this number and the other builds
+        continue.
+      '';
+    };
     evaluationMemoryMib = lib.mkOption {
       type = lib.types.nullOr lib.types.ints.positive;
       default = if spec == null then null else spec.evaluation_memory_mib or null;
@@ -88,6 +98,7 @@ in
       Slice = "builds.slice";
       MemoryMax = "${toString cfg.memoryMib}M";
       MemorySwapMax = 0;
+      LimitNPROC = cfg.tasksPerBuild;
       OOMPolicy = "continue";
     };
   };

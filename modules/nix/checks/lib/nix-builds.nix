@@ -19,6 +19,8 @@ let
   placement = build "placement" "cat /proc/self/cgroup > $out; echo $NIX_BUILD_CORES >> $out";
   hog = build "hog" "dd if=/dev/zero of=/dev/null bs=${toString (2 * memoryMib)}M count=1 && echo done > $out";
   neighbour = build "neighbour" "held=$(head -c ${toString (memoryMib / 8)}m /dev/zero | tr '\\0' x); sleep 15; echo neighbour > $out";
+  # After the first call the builder starts no process: it has no task left for one.
+  forks = build "forks" "fork() { fork | fork & }; fork; i=0; while [ $i -lt 3000000 ]; do i=$((i + 1)); done; ulimit -u > $out";
   after = build "after" "echo after > $out";
 in
 pkgs.testers.runNixOSTest {
@@ -40,6 +42,7 @@ pkgs.testers.runNixOSTest {
       };
     };
 
+    system.nixBuilds.tasksPerBuild = 128;
     nix.settings.substituters = pkgs.lib.mkForce [ ];
     boot.kernel.sysctl."vm.panic_on_oom" = 0;
     swapDevices = [
@@ -95,5 +98,9 @@ pkgs.testers.runNixOSTest {
         machine.wait_until_fails("kill -0 $(cat /tmp/neighbour.pid)")
         output = machine.succeed("tail -n 1 /tmp/neighbour.log").strip()
         assert machine.succeed(f"cat {output}").strip() == "neighbour", machine.succeed("cat /tmp/neighbour.log")
+
+    with subtest("a build that forks without end stops at its limit, and the next build works"):
+        assert machine.succeed(f"cat {build('${forks}')}").strip() == "128"
+        assert machine.succeed(f"cat {build('${after}')}").strip() == "after"
   '';
 }
