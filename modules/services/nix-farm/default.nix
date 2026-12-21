@@ -878,7 +878,6 @@ in
         services.nixbot = {
           agents = {
             enable = true;
-            host = "::";
             port = ports.agents;
             tls = {
               certFile = "${runtime}/worker.crt";

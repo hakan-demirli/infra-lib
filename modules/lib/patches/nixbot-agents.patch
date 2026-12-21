@@ -26,10 +26,10 @@ index af4991d..5e9259b 100644
  }
 diff --git a/checks/nixbot-agents.nix b/checks/nixbot-agents.nix
 new file mode 100644
-index 0000000..34b7865
+index 0000000..9e36f33
 --- /dev/null
 +++ b/checks/nixbot-agents.nix
-@@ -0,0 +1,371 @@
+@@ -0,0 +1,370 @@
 +let
 +  agents = [
 +    "agent1"
@@ -148,7 +148,6 @@ index 0000000..34b7865
 +          };
 +          agents = {
 +            enable = true;
-+            host = "::";
 +            tls = {
 +              certFile = "${pki pkgs}/service.crt";
 +              keyFile = "${pki pkgs}/service.key";
@@ -403,7 +402,7 @@ index 0000000..34b7865
 +}
 diff --git a/docs/AGENTS.md b/docs/AGENTS.md
 new file mode 100644
-index 0000000..a2f63f5
+index 0000000..ec7f1f6
 --- /dev/null
 +++ b/docs/AGENTS.md
 @@ -0,0 +1,117 @@
@@ -437,10 +436,10 @@ index 0000000..a2f63f5
 +
 +Where the derivations are built is a separate question. With
 +[`buildStore`](../nixosModules/nixbot.nix), the agent hands them to a build
-+farm, and its own machine only runs the evaluator and the build clients.
-+Without it, the agent builds in its own store. Builds that the evaluation
-+itself needs (import-from-derivation) always run in the store of the agent,
-+so an evaluation does not depend on the build store.
++farm, and its own machine only runs the evaluator and the build clients. Without
++it, the agent builds in its own store. Builds that the evaluation itself needs
++(import-from-derivation) always run in the store of the agent, so an evaluation
++does not depend on the build store.
 +
 +Effects run on the service. They need the secrets of the service, and they
 +evaluate what they need themselves.
@@ -2502,10 +2501,10 @@ index 9bc9bec..85a256d 100644
              logger.exception(
                  "unexpected error building attribute",
 diff --git a/nixbot/nixbot/config.py b/nixbot/nixbot/config.py
-index 521c23c..40dd0d9 100644
+index 521c23c..b44dbbe 100644
 --- a/nixbot/nixbot/config.py
 +++ b/nixbot/nixbot/config.py
-@@ -238,6 +238,51 @@ class BuildStoreConfig(BaseModel):
+@@ -238,6 +238,53 @@ class BuildStoreConfig(BaseModel):
          return any(fnmatch.fnmatchcase(repo, pattern) for pattern in self.repos)
  
  
@@ -2529,7 +2528,9 @@ index 521c23c..40dd0d9 100644
 +
 +    model_config = ConfigDict(extra="forbid")
 +
-+    host: str = "127.0.0.1"
++    # None listens on every address of the host, IPv4 and IPv6. An
++    # IPv6 wildcard address alone takes no IPv4 connection.
++    host: str | None = "127.0.0.1"
 +    port: int = 8011
 +    tls: AgentsTlsConfig | None = None
 +    # fnmatch patterns for the common name of an agent's certificate.
@@ -2557,7 +2558,7 @@ index 521c23c..40dd0d9 100644
  class PrApprovalConfig(BaseModel):
      """Hold pull requests from outside contributors until a maintainer
      approves them (docs/GITHUB.md). GitHub only: the decision uses the
-@@ -397,6 +442,7 @@ class Config(BaseModel):
+@@ -397,6 +444,7 @@ class Config(BaseModel):
      build_store: BuildStoreConfig | None = None
      # Stores for individual repositories, consulted before `build_store`.
      build_stores: list[BuildStoreConfig] = []
@@ -2565,7 +2566,7 @@ index 521c23c..40dd0d9 100644
  
      gitea: GiteaConfig | None = None
      gitlab: GitlabConfig | None = None
-@@ -464,6 +510,21 @@ class Config(BaseModel):
+@@ -464,6 +512,21 @@ class Config(BaseModel):
              raise ValueError(msg)
          return self
  
@@ -2968,10 +2969,10 @@ index 61fa23d..052d078 100644
 +    return tmp_path / "control"
 diff --git a/nixbot/nixbot/tests/test_agents.py b/nixbot/nixbot/tests/test_agents.py
 new file mode 100644
-index 0000000..714c37d
+index 0000000..8e75244
 --- /dev/null
 +++ b/nixbot/nixbot/tests/test_agents.py
-@@ -0,0 +1,619 @@
+@@ -0,0 +1,643 @@
 +"""Agents: the wire format, the transfer of a commit, placement, and
 +what the service sees when an agent is lost."""
 +
@@ -2983,6 +2984,7 @@ index 0000000..714c37d
 +import ipaddress
 +import os
 +import signal
++import socket
 +import ssl
 +import struct
 +from typing import TYPE_CHECKING
@@ -3400,6 +3402,29 @@ index 0000000..714c37d
 +        # It keeps the socket open and says nothing more.
 +        await wait_until(lambda: pool.agents() == [])
 +        await channel.close()
++
++
++async def test_no_host_listens_on_ipv4_and_ipv6(tmp_path: Path) -> None:
++    ca = _certificate(tmp_path, "ca")
++    _certificate(tmp_path, "service", ca)
++    # One port for both families: with port 0 each family gets its own.
++    with socket.socket() as probe:
++        probe.bind(("127.0.0.1", 0))
++        port = probe.getsockname()[1]
++    async with running_pool(
++        host=None,
++        port=port,
++        tls={
++            "cert_file": tmp_path / "service.crt",
++            "key_file": tmp_path / "service.key",
++            "client_ca_file": tmp_path / "ca.crt",
++        },
++    ) as pool:
++        for address in ("127.0.0.1", "::1"):
++            _, writer = await asyncio.open_connection(address, port)
++            writer.close()
++            await writer.wait_closed()
++        del pool
 +
 +
 +async def test_an_agent_of_another_protocol_is_refused(tmp_path: Path) -> None:
@@ -4200,7 +4225,7 @@ index 0000000..cf957bc
 +  };
 +}
 diff --git a/nixosModules/nixbot.nix b/nixosModules/nixbot.nix
-index e5e55a7..914f382 100644
+index e5e55a7..8a6901c 100644
 --- a/nixosModules/nixbot.nix
 +++ b/nixosModules/nixbot.nix
 @@ -56,6 +56,26 @@ let
@@ -4230,7 +4255,7 @@ index e5e55a7..914f382 100644
        build_stores = lib.mapAttrsToList (repos: store: {
          inherit (store) url;
          oidc_audience = store.oidcAudience;
-@@ -310,6 +330,84 @@ in
+@@ -310,6 +330,87 @@ in
        description = "Global cap on concurrent attribute builds. Defaults to the CPU count.";
      };
  
@@ -4247,9 +4272,12 @@ index e5e55a7..914f382 100644
 +      '';
 +
 +      host = lib.mkOption {
-+        type = lib.types.str;
-+        default = "::";
-+        description = "Address that the listener for agents binds to.";
++        type = lib.types.nullOr lib.types.str;
++        default = null;
++        description = ''
++          Address that the listener for agents binds to. Null listens on
++          every address of the host, IPv4 and IPv6.
++        '';
 +      };
 +
 +      port = lib.mkOption {
@@ -4315,7 +4343,7 @@ index e5e55a7..914f382 100644
      buildStore = {
        url = lib.mkOption {
          type = lib.types.nullOr lib.types.str;
-@@ -1128,6 +1226,30 @@ in
+@@ -1128,6 +1229,32 @@ in
            cfg.database.createLocally -> (cfg.database.url == null && cfg.database.urlFile == null);
          message = "database.url/database.urlFile are ignored while database.createLocally is enabled; disable it to use a remote database.";
        }
@@ -4336,11 +4364,13 @@ index e5e55a7..914f382 100644
 +        assertion =
 +          !cfg.agents.enable
 +          || cfg.agents.tls.certFile != null
-+          || lib.elem cfg.agents.host [
-+            "127.0.0.1"
-+            "::1"
-+            "localhost"
-+          ];
++          ||
++            cfg.agents.host != null
++            && lib.elem cfg.agents.host [
++              "127.0.0.1"
++              "::1"
++              "localhost"
++            ];
 +        message = "services.nixbot.agents needs tls unless agents.host is a loopback address: an agent runs what the service sends.";
 +      }
      ];
