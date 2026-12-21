@@ -1,0 +1,160 @@
+diff --git a/client/client.go b/client/client.go
+index 64c2575..5fbb292 100644
+--- a/client/client.go
++++ b/client/client.go
+@@ -257,8 +257,8 @@ func deferCloseBody(resp *http.Response) {
+ }
+ 
+ // HTTPStatusError carries the status code of an unexpected HTTP response so
+-// callers can branch on it (e.g. a 404 mid-multipart means a peer already
+-// finished the NAR and the upload was aborted).
++// callers can branch on it (e.g. a 404 mid-multipart can mean that another
++// push completed the NAR and S3 dropped our upload).
+ type HTTPStatusError struct {
+ 	StatusCode int
+ 	Body       string
+diff --git a/client/exists.go b/client/exists.go
+index 383924b..bc19c54 100644
+--- a/client/exists.go
++++ b/client/exists.go
+@@ -5,6 +5,7 @@ import (
+ 	"errors"
+ 	"fmt"
+ 	"net/http"
++	"slices"
+ 
+ 	"github.com/Mic92/niks3/api"
+ )
+@@ -51,3 +52,17 @@ func (c *Client) ClosuresExist(ctx context.Context, paths []string) (map[string]
+ 
+ 	return exists, nil
+ }
++
++// objectExists reports whether the cache serves the object: a push uploaded
++// it and garbage collection has not marked it.
++func (c *Client) objectExists(ctx context.Context, key string) (bool, error) {
++	req := api.ExistsRequest{Keys: []string{key}}
++
++	var resp api.ExistsResponse
++
++	if err := c.doJSONRequest(ctx, http.MethodPost, c.baseURL.JoinPath("api/objects/exists").String(), req, &resp, http.StatusOK); err != nil {
++		return false, fmt.Errorf("querying object %s: %w", key, err)
++	}
++
++	return slices.Contains(resp.Exists, key), nil
++}
+diff --git a/client/multipart.go b/client/multipart.go
+index 7d217bc..b6d2702 100644
+--- a/client/multipart.go
++++ b/client/multipart.go
+@@ -10,6 +10,7 @@ import (
+ 	"slices"
+ 	"strings"
+ 	"sync"
++	"time"
+ 
+ 	"golang.org/x/sync/errgroup"
+ )
+@@ -147,8 +148,42 @@ const partsInFlight = 4
+ 
+ var errProducerFailed = errors.New("producer failed")
+ 
++// uploadLost reports whether S3 refused a part because it no longer has the
++// multipart upload.
++func uploadLost(err error) bool {
++	var statusErr *HTTPStatusError
++
++	return errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusNotFound && strings.Contains(statusErr.Body, "NoSuchUpload")
++}
++
++// completedByPeer reports whether another push completed objectKey. The
++// server records the object a moment after S3 completed it, so a "no" is
++// asked again as often as a failed request is retried.
++func (c *Client) completedByPeer(ctx context.Context, objectKey string) bool {
++	for attempt := 0; ; attempt++ {
++		exists, err := c.objectExists(ctx, objectKey)
++		if err != nil {
++			slog.Warn("Failed to ask for the object of a lost multipart upload", "object_key", objectKey, "error", err)
++
++			return false
++		}
++
++		if exists || attempt >= c.Retry.MaxRetries {
++			return exists
++		}
++
++		select {
++		case <-ctx.Done():
++			return false
++		case <-time.After(c.Retry.calculateBackoff(attempt)):
++		}
++	}
++}
++
+ // uploadMultipart uploads what produce writes and completes the upload only
+-// if produce returned nil: the server registers a completed object.
++// if produce returned nil: the server registers a completed object. It also
++// returns nil when another push completed the object first, which can end
++// produce early.
+ func (c *Client) uploadMultipart(ctx context.Context, produce func(io.Writer) error, multipartInfo *MultipartUploadInfo, objectKey string, partSize int) error {
+ 	slog.Debug("Uploading", "object_key", objectKey, "part_size", partSize)
+ 
+@@ -171,7 +206,17 @@ func (c *Client) uploadMultipart(ctx context.Context, produce func(io.Writer) er
+ 	// Ends a producer that still writes.
+ 	_ = pr.Close()
+ 
+-	if perr := <-produced; perr != nil && (err == nil || errors.Is(err, errProducerFailed)) {
++	perr := <-produced
++
++	// Garage drops a multipart upload when a later upload of the same key
++	// completes. The object is then in the cache without our parts.
++	if uploadLost(err) && c.completedByPeer(ctx, objectKey) {
++		slog.Info("Another push completed the upload", "object_key", objectKey)
++
++		return nil
++	}
++
++	if perr != nil && (err == nil || errors.Is(err, errProducerFailed)) {
+ 		return perr
+ 	}
+ 
+diff --git a/client/nar_task.go b/client/nar_task.go
+index 767051c..ad6eab2 100644
+--- a/client/nar_task.go
++++ b/client/nar_task.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"fmt"
+ 	"log/slog"
++	"sync/atomic"
+ 
+ 	"golang.org/x/sync/errgroup"
+ )
+@@ -19,9 +20,14 @@ func (c *Client) uploadNARWithListing(
+ 		return fmt.Errorf("missing PathInfo for NAR %s", narTask.key)
+ 	}
+ 
+-	var listingUpload errgroup.Group
++	var (
++		listingUpload errgroup.Group
++		listed        atomic.Bool
++	)
+ 
+ 	onListing := func(listing *NarListing) {
++		listed.Store(true)
++
+ 		if lsTask == nil || listing == nil {
+ 			return
+ 		}
+@@ -45,5 +51,11 @@ func (c *Client) uploadNARWithListing(
+ 		return fmt.Errorf("uploading NAR %s: %w", narTask.key, err)
+ 	}
+ 
++	// Another push completed the NAR before our dump got to the listing,
++	// which is keyed by store path and may be ours alone to upload.
++	if lsTask != nil && !listed.Load() {
++		return c.uploadMetadataOnly(ctx, lsTask, pathInfo)
++	}
++
+ 	return listingErr //nolint:wrapcheck // wrapped in the task
+ }
