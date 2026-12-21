@@ -12,6 +12,7 @@ let
   slurmPorts = import ./slurm-ports.nix;
   exporterPorts = import ./exporter-ports.nix;
   buildbarnMonitoring = import ./buildbarn-monitoring.nix { inherit lib; };
+  nixFarmMonitoring = import ./nix-farm-monitoring.nix { inherit lib; };
 
   tags = {
     fleetAdmin = "tag:fleet-admin-client";
@@ -106,6 +107,7 @@ let
     ++ buildbarnMonitoring.portsOf (
       buildbarnMonitoring.targetsOf { inherit clusters hosts hostToCluster; }
     )
+    ++ nixFarmMonitoring.portsOf (nixFarmMonitoring.targetsOf { inherit clusters; })
   );
 
   pushHosts = lib.filter (

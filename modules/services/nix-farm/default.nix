@@ -237,6 +237,7 @@ in
     inputs.nix-grpc-store.nixosModules.default
     inputs.niks3.nixosModules.niks3
     ../../system/nix-builds.nix
+    ../../common/tailnet-only-ports.nix
   ];
 
   options.services.cluster-nix-farm = {
@@ -535,6 +536,8 @@ in
         # Nix asks again after this time, and the default is five minutes.
         nix.settings.stalled-download-timeout = lib.mkDefault 30;
 
+        cluster.firewall.tailnetOnlyTCPPorts = lib.optional node ports.diagnostics.daemon;
+
         networking.firewall.allowedTCPPorts = mkIf cfg.openFirewall (
           [
             ports.storage.rpc
@@ -569,7 +572,7 @@ in
             listen = "[::]:${toString ports.daemon}";
             idleTimeout = null;
             roles = lib.optional cfg.builder.enable "builder" ++ lib.optional cfg.scheduler.enable "scheduler";
-            metricsListen = "${loopback}:${toString ports.diagnostics.daemon}";
+            metricsListen = "0.0.0.0:${toString ports.diagnostics.daemon}";
             tls = {
               certFile = "${runtime}/worker.crt";
               keyFile = "${runtime}/worker.key";

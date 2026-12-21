@@ -55,6 +55,24 @@ let
     }
   ) buildbarnMonitoring.roles;
 
+  nixFarmMonitoring = import ../lib/nix-farm-monitoring.nix { inherit lib; };
+  nixFarmTargets = nixFarmMonitoring.targetsOf { clusters = cluster.clusters or { }; };
+  nixFarmJobs = lib.concatMap (
+    role:
+    let
+      targets = lib.filter (id: scrapeableHosts ? ${id}) nixFarmTargets.${role};
+    in
+    lib.optional (targets != [ ]) {
+      job_name = "nix-farm-${role}";
+      scrape_interval = "30s";
+      static_configs = [
+        {
+          targets = map (id: "${qualify id}:${toString (nixFarmMonitoring.portOf role)}") targets;
+        }
+      ];
+    }
+  ) nixFarmMonitoring.roles;
+
   serviceMetrics = {
     harmonia = {
       module = "infra:services/harmonia";
@@ -157,7 +175,11 @@ let
       };
     };
     scrape_configs =
-      (lib.concatMap mkScrapeJob deployedExporters) ++ buildbarnJobs ++ serviceJobs ++ extraJobs;
+      (lib.concatMap mkScrapeJob deployedExporters)
+      ++ buildbarnJobs
+      ++ nixFarmJobs
+      ++ serviceJobs
+      ++ extraJobs;
   };
 
   scrapeConfigFile = pkgs.writeText "vm-scrape.yml" (builtins.toJSON scrapeConfig);
