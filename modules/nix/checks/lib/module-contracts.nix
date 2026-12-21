@@ -818,7 +818,7 @@ let
       in
       daemon.Slice == "builds.slice"
       && daemon.MemoryMax == "16384M"
-      && daemon.MemorySwapMax == "16384M"
+      && daemon.MemorySwapMax == 0
       && daemon.OOMPolicy == "continue"
       && !(daemon ? CPUQuota)
       && nixBuilds.systemd.slices.builds.sliceConfig.CPUWeight == 20

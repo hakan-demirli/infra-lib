@@ -51,9 +51,10 @@ in
       {
         type = lib.types.ints.positive;
         description = ''
-          Memory that all builds cannot exceed together. The builds can
-          also use this amount of swap. The kernel kills a build over the
-          limit; the daemon and the other builds continue.
+          Memory that all builds cannot exceed together. The kernel kills
+          a build over the limit; the daemon and the other builds continue.
+          The builds get no swap: a build that fills swap pushes the other
+          builds out of memory first, and the kernel then kills them too.
         '';
       }
       // lib.optionalAttrs (spec != null) { default = spec.memory_mib; }
@@ -86,7 +87,7 @@ in
     systemd.services.nix-daemon.serviceConfig = {
       Slice = "builds.slice";
       MemoryMax = "${toString cfg.memoryMib}M";
-      MemorySwapMax = "${toString cfg.memoryMib}M";
+      MemorySwapMax = 0;
       OOMPolicy = "continue";
     };
   };

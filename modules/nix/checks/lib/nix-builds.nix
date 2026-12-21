@@ -18,6 +18,7 @@ let
 
   placement = build "placement" "cat /proc/self/cgroup > $out; echo $NIX_BUILD_CORES >> $out";
   hog = build "hog" "dd if=/dev/zero of=/dev/null bs=${toString (2 * memoryMib)}M count=1 && echo done > $out";
+  neighbour = build "neighbour" "held=$(head -c ${toString (memoryMib / 8)}m /dev/zero | tr '\\0' x); sleep 15; echo neighbour > $out";
   after = build "after" "echo after > $out";
 in
 pkgs.testers.runNixOSTest {
@@ -41,6 +42,12 @@ pkgs.testers.runNixOSTest {
 
     nix.settings.substituters = pkgs.lib.mkForce [ ];
     boot.kernel.sysctl."vm.panic_on_oom" = 0;
+    swapDevices = [
+      {
+        device = "/swapfile";
+        size = 256;
+      }
+    ];
 
     virtualisation = {
       memorySize = 2048;
@@ -72,7 +79,7 @@ pkgs.testers.runNixOSTest {
         assert machine.succeed("cat /sys/fs/cgroup/builds.slice/cpu.max").split()[0] == "max"
         limit = str(${toString memoryMib} * 1024**2)
         assert machine.succeed(f"cat {cgroup}/memory.max").strip() == limit
-        assert machine.succeed(f"cat {cgroup}/memory.swap.max").strip() == limit
+        assert machine.succeed(f"cat {cgroup}/memory.swap.max").strip() == "0"
 
     with subtest("a build over the memory limit fails, and the daemon stays up"):
         run = machine.succeed(invocation)
@@ -80,5 +87,13 @@ pkgs.testers.runNixOSTest {
         machine.succeed(f"grep -q '^oom_kill [1-9]' {cgroup}/memory.events")
         assert machine.succeed(invocation) == run, "the nix daemon restarted"
         assert machine.succeed(f"cat {build('${after}')}").strip() == "after"
+
+    with subtest("a build next to a build over the memory limit continues"):
+        machine.succeed(f"{client} ${neighbour} > /tmp/neighbour.log 2>&1 & echo $! > /tmp/neighbour.pid")
+        machine.wait_until_succeeds("ps -eo user=,comm= | grep -q '^nixbld.* sleep$'")
+        machine.fail(f"{client} ${hog} 2>&1")
+        machine.wait_until_fails("kill -0 $(cat /tmp/neighbour.pid)")
+        output = machine.succeed("tail -n 1 /tmp/neighbour.log").strip()
+        assert machine.succeed(f"cat {output}").strip() == "neighbour", machine.succeed("cat /tmp/neighbour.log")
   '';
 }
