@@ -106,12 +106,26 @@ pkgs.testers.runNixOSTest {
         return forge.succeed(send(method, path, payload))
 
 
+    # Not the account of the token of the queue.
+    author = {"name": "An Author", "email": "author@example.com"}
+    committer = {"name": "A Committer", "email": "committer@example.com"}
+
+
     def commit(branch, path, new_branch=None):
         api_send("POST", repo + "/contents/" + path, {
             "content": base64.b64encode((new_branch or branch).encode()).decode(),
             "message": path,
             "branch": branch,
+            "author": author,
+            "committer": committer,
+            "dates": {"author": "2020-01-02T03:04:05+06:00", "committer": "2021-02-03T04:05:06+07:00"},
         } | ({"new_branch": new_branch} if new_branch else {}))
+
+
+    # All that the queue must keep of a commit.
+    def written(sha):
+        said = api_get(repo + f"/git/commits/{sha}")["commit"]
+        return (said["author"], said["committer"], said["message"])
 
 
     # Forgejo takes a request to merge only when it does not look for conflicts.
@@ -201,8 +215,18 @@ pkgs.testers.runNixOSTest {
         assert timeline(second) == ["pull_push", "pull_scheduled_merge"], timeline(second)
 
     with subtest("the oldest pull request gets the tip, and Forgejo gets its request again"):
+        before = head(second)
         steps_until(has_tip(second))
         forge.fail(has_tip(third))
+        assert head(second) != before
+
+    with subtest("a commit that gets the tip keeps its author, its committer, both dates and its message"):
+        kept = written(head(second))
+        assert kept == written(before), (kept, written(before))
+        assert kept[0]["name"] == author["name"] and kept[1]["email"] == committer["email"], kept
+        assert kept[0]["date"] != kept[1]["date"], kept
+
+    with subtest("Forgejo merges that pull request when its checks pass"):
         steps_until(said(f"Forgejo has the request to merge #{second} again"))
         forge.fail(merged(second))
         report(second, "success")
@@ -266,5 +290,10 @@ pkgs.testers.runNixOSTest {
         forge.wait_until_succeeds(merged(eighth), timeout=60)
         forge.succeed(said(f"#{eighth} gets the tip of main"))
         forge.fail(said("Finished"), said("Starting"))
+
+    with subtest("no commit of the branch has the account of the queue as committer"):
+        landed = api_get(repo + "/commits?sha=main&limit=50&stat=false&verification=false&files=false")
+        committers = [entry["commit"]["committer"]["email"] for entry in landed]
+        assert len(committers) > 10 and set(committers[:-1]) == {committer["email"]}, committers
   '';
 }
