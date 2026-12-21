@@ -445,12 +445,13 @@ pkgs.testers.runNixOSTest {
           wait_for_builders(3)
           worker_ids = {boot_id(node) for node in workers.values()}
 
-      with subtest("a build continues when the host of its builder kills the Nix daemon"):
+      with subtest("a build continues when the host of its builder kills the unit of the build"):
           start_build("evicted", 30)
           victim = assigned_worker("evicted")
           wait_until_building(victim)
-          victim.succeed("systemctl kill --kill-whom=all --signal=KILL nix-daemon.service")
+          victim.succeed("systemctl kill --kill-whom=all --signal=KILL 'nix-build-*@*.service'")
           assert finish_build("evicted") <= worker_ids
+          control.succeed("grep -q 'asking the scheduler again' /tmp/evicted.err")
           wait_for_builders(3)
 
       with subtest("a builder leaves the farm while its storage node cannot serve"):
