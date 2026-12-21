@@ -561,6 +561,13 @@ in
         # Nix asks again after this time, and the default is five minutes.
         nix.settings.stalled-download-timeout = lib.mkDefault 30;
 
+        # The kernel gives no outgoing connection a port on which the farm
+        # listens: such a connection keeps the balancer or the daemon from its start.
+        boot.kernel.sysctl."net.ipv4.ip_local_reserved_ports" = lib.concatMapStringsSep "," toString [
+          ports.balancer
+          ports.daemon
+        ];
+
         cluster.firewall.tailnetOnlyTCPPorts = lib.optional node ports.diagnostics.daemon;
 
         networking.firewall.allowedTCPPorts = mkIf cfg.openFirewall (

@@ -367,6 +367,10 @@ pkgs.testers.runNixOSTest {
           assert "--role builder " in command and "--max-jobs 2 " in command, command
           assert worker1.succeed("systemctl show -p Slice --value nix-grpc-daemon.service").strip() == "builds.slice"
 
+      with subtest("no outgoing connection takes a port on which the farm listens"):
+          reserved = worker1.succeed("sysctl -n net.ipv4.ip_local_reserved_ports").strip()
+          assert reserved == "${toString ports.balancer}-${toString ports.daemon}", reserved
+
       with subtest("a builder leaves the paths of an upstream cache out of the farm cache"):
           assert "--skip-signed-by cache.nixos.org-1" in command, command
 
