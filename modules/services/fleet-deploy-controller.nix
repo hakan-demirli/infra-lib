@@ -66,10 +66,18 @@ let
                 {state: "waiting", reason: "gate", revision: null}
               elif $metrics == null and ($spec.after | length) > 0 then
                 {state: "waiting", reason: "metrics-unreachable", revision: $revision}
-              elif all($spec.after[]; . as $dependency | $active[$dependency] != null and any($metrics.running[]; .node == $dependency and order(.revision) <= order($revision))) then
-                {state: "ready", reason: "none", revision: $revision}
               else
-                {state: "waiting", reason: "dependency", revision: $revision}
+                [$spec.after[] | . as $dependency
+                  | if $active[$dependency] == null then null
+                    else [$metrics.running[] | select(.node == $dependency) | order(.revision)] | min
+                    end] as $reached
+                | if any($reached[]; . == null or . >= ($history | length)) then
+                    {state: "waiting", reason: "dependency", revision: $revision}
+                  else
+                    # A host goes no further than the hosts it follows. It takes
+                    # their revision and does not wait until they run the newest one.
+                    {state: "ready", reason: "none", revision: $history[[order($revision)] + $reached | max]}
+                  end
               end
             ) + {wave: $spec.wave, hold: (if $active[$host] == null then $spec.hold else null end), cache: $spec.cache, delivery: $spec.delivery}
         ))

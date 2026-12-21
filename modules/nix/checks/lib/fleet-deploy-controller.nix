@@ -193,7 +193,9 @@ pkgs.testers.runNixOSTest {
         assert plan["deploy_revision"] == third, plan
         built(plan, "canary", third)
         built(plan, "slurmctl", second)
-        waiting(plan, "compute", "dependency")
+
+    with subtest("a Slurm node takes the revision of its controller while the controller is behind"):
+        built(plan, "compute", first)
 
     with subtest("failed units, a failed upgrade or a down canary block the next wave"):
         for canary in [
