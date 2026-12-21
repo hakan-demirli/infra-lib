@@ -402,10 +402,10 @@ index 0000000..9e36f33
 +}
 diff --git a/docs/AGENTS.md b/docs/AGENTS.md
 new file mode 100644
-index 0000000..ec7f1f6
+index 0000000..c97463c
 --- /dev/null
 +++ b/docs/AGENTS.md
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,120 @@
 +# Agents
 +
 +By default one machine does everything: it receives the webhooks, evaluates,
@@ -455,6 +455,9 @@ index 0000000..ec7f1f6
 +  begin at the evaluation, because the derivations were in the store of the lost
 +  agent. What was built and is in the build store is not built again.
 +- A build that loses its agent `runAttempts` times fails.
++- An agent that stops on purpose, as for an update of its host, tells the
++  service first. Its builds start again in the same way, but the stop does not
++  count: an update of every host fails no build.
 +
 +A restart of the service has the same effect on the agents: they stop their work
 +and connect again.
@@ -632,10 +635,10 @@ index 0000000..9c5d9f8
 +        return cls.model_validate(data)
 diff --git a/nixbot/nixbot/agents/daemon.py b/nixbot/nixbot/agents/daemon.py
 new file mode 100644
-index 0000000..4f129c5
+index 0000000..bb1b744
 --- /dev/null
 +++ b/nixbot/nixbot/agents/daemon.py
-@@ -0,0 +1,535 @@
+@@ -0,0 +1,548 @@
 +"""The agent process.
 +
 +It connects to the service and does what the service asks for a run:
@@ -753,6 +756,14 @@ index 0000000..4f129c5
 +    def __post_init__(self) -> None:
 +        self.sources = SourceCache(self.config.state_dir / "repos")
 +        self.eval_runner = EvalRunner(limiter=CgroupLimiter.create())
++        self.task: asyncio.Task[None] | None = None
++        self._stopping = False
++
++    def stop(self) -> None:
++        """End run() and tell the service that this is on purpose."""
++        self._stopping = True
++        if self.task is not None:
++            self.task.cancel()
 +
 +    @property
 +    def runs_dir(self) -> Path:
@@ -760,6 +771,7 @@ index 0000000..4f129c5
 +
 +    async def run(self) -> None:
 +        """Serve the service until cancelled, reconnecting forever."""
++        self.task = asyncio.current_task()
 +        while True:
 +            try:
 +                await self.serve_once()
@@ -784,6 +796,11 @@ index 0000000..4f129c5
 +        session = Session(self, Channel(reader, writer))
 +        try:
 +            await session.run()
++        except asyncio.CancelledError:
++            if self._stopping:
++                with contextlib.suppress(ConnectionLostError, OSError):
++                    await session.channel.send({"t": "bye"})
++            raise
 +        finally:
 +            await session.aclose()
 +
@@ -1149,17 +1166,16 @@ index 0000000..4f129c5
 +
 +async def run(config: AgentConfig) -> None:
 +    """Run the agent until a termination signal arrives."""
-+    task = asyncio.current_task()
-+    assert task is not None  # noqa: S101
++    agent = Agent(config)
 +    loop = asyncio.get_running_loop()
 +    for sig in (signal.SIGINT, signal.SIGTERM):
-+        loop.add_signal_handler(sig, task.cancel)
++        loop.add_signal_handler(sig, agent.stop)
 +    logger.info(
 +        "nixbot agent starting",
 +        extra={"agent": config.name, "state_dir": str(config.state_dir)},
 +    )
 +    with contextlib.suppress(asyncio.CancelledError):
-+        await Agent(config).run()
++        await agent.run()
 +    logger.info("nixbot agent shutting down")
 +
 +
@@ -1173,10 +1189,10 @@ index 0000000..4f129c5
 +    main()
 diff --git a/nixbot/nixbot/agents/pool.py b/nixbot/nixbot/agents/pool.py
 new file mode 100644
-index 0000000..db50c5b
+index 0000000..2a67182
 --- /dev/null
 +++ b/nixbot/nixbot/agents/pool.py
-@@ -0,0 +1,573 @@
+@@ -0,0 +1,587 @@
 +"""Service side of the agents: connections, placement and run leases.
 +
 +An agent connects and says how many evaluations it runs at once. A run
@@ -1235,6 +1251,11 @@ index 0000000..db50c5b
 +    agent; what it built so far is in the build store."""
 +
 +
++class AgentLeftError(AgentLostError):
++    """The agent stopped on purpose, as for an update of its host. The
++    run starts again like after a lost agent, but nothing failed."""
++
++
 +class AgentCallError(Exception):
 +    """The agent could not do what the service asked."""
 +
@@ -1246,8 +1267,9 @@ index 0000000..db50c5b
 +class Call:
 +    """One request to an agent: messages while it runs, then a reply."""
 +
-+    def __init__(self, agent: str) -> None:
-+        self.agent = agent
++    def __init__(self, conn: AgentConnection) -> None:
++        self.conn = conn
++        self.agent = conn.name
 +        # None: the connection is lost.
 +        self.inbox: asyncio.Queue[Message | None] = asyncio.Queue()
 +        self.reply: Message | None = None
@@ -1257,7 +1279,7 @@ index 0000000..db50c5b
 +        while True:
 +            message = await self.inbox.get()
 +            if message is None:
-+                raise AgentLostError(self.agent)
++                raise self.conn.lost_error()
 +            if message["t"] == "reply":
 +                self.reply = message
 +                if not message.get("ok"):
@@ -1283,10 +1305,15 @@ index 0000000..db50c5b
 +        self.evals = 0
 +        self.leases: set[RunLease] = set()
 +        self.lost = False
++        # The agent said bye before the connection ended.
++        self.left = False
 +        self._ids = itertools.count(1)
 +        self._calls: dict[int, Call] = {}
 +        self._streams: dict[int, asyncio.StreamReader] = {}
 +        self._background: set[asyncio.Task[None]] = set()
++
++    def lost_error(self) -> AgentLostError:
++        return (AgentLeftError if self.left else AgentLostError)(self.name)
 +
 +    def _mark_lost(self) -> None:
 +        if self.lost:
@@ -1300,21 +1327,21 @@ index 0000000..db50c5b
 +
 +    async def send(self, message: Message) -> None:
 +        if self.lost:
-+            raise AgentLostError(self.name)
++            raise self.lost_error()
 +        try:
 +            await self.channel.send(message)
 +        except ConnectionLostError as e:
 +            self._mark_lost()
-+            raise AgentLostError(self.name) from e
++            raise self.lost_error() from e
 +
 +    async def send_data(self, stream: int, data: bytes) -> None:
 +        if self.lost:
-+            raise AgentLostError(self.name)
++            raise self.lost_error()
 +        try:
 +            await self.channel.send_data(stream, data)
 +        except ConnectionLostError as e:
 +            self._mark_lost()
-+            raise AgentLostError(self.name) from e
++            raise self.lost_error() from e
 +
 +    def send_soon(self, message: Message) -> None:
 +        """Send without waiting. For cleanup on paths that must not block."""
@@ -1348,7 +1375,7 @@ index 0000000..db50c5b
 +    @contextlib.asynccontextmanager
 +    async def call(self, message: Message) -> AsyncIterator[Call]:
 +        request_id = next(self._ids)
-+        call = Call(self.name)
++        call = Call(self)
 +        self._calls[request_id] = call
 +        try:
 +            await self.send({**message, "id": request_id})
@@ -1391,6 +1418,9 @@ index 0000000..db50c5b
 +                if reader is not None:
 +                    reader.feed_data(frame.chunk)
 +                continue
++            if frame.get("t") == "bye":
++                self.left = True
++                return
 +            call = self._calls.get(frame.get("id", 0))
 +            if call is not None:
 +                call.inbox.put_nowait(frame)
@@ -1739,7 +1769,7 @@ index 0000000..db50c5b
 +            msg = f"build {build_id} has no agent"
 +            raise RuntimeError(msg)
 +        if lease.conn.lost:
-+            raise AgentLostError(lease.conn.name)
++            raise lease.conn.lost_error()
 +        return lease
 +
 +    def release(self, build_id: int) -> None:
@@ -2059,10 +2089,10 @@ index 0000000..965a052
 +            await _git(clone, "worktree", "prune", check=False)
 diff --git a/nixbot/nixbot/agents/wire.py b/nixbot/nixbot/agents/wire.py
 new file mode 100644
-index 0000000..d0bd476
+index 0000000..d335c03
 --- /dev/null
 +++ b/nixbot/nixbot/agents/wire.py
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,136 @@
 +"""Frames between the service and an agent.
 +
 +A frame is a 5 byte header (payload length, frame kind) and a payload.
@@ -2074,7 +2104,9 @@ index 0000000..d0bd476
 +Both sides send a ping at a fixed interval and close the connection
 +when nothing arrived for the timeout. A closed connection is the only
 +failure signal: the service gives the runs of that agent to another
-+one, and the agent stops everything it ran for the service.
++one, and the agent stops everything it ran for the service. An agent
++that stops on purpose says `bye` first, so the service does not count
++the stop as a failure of its runs.
 +"""
 +
 +from __future__ import annotations
@@ -2325,14 +2357,14 @@ index 8b4d0d5..62dbe77 100644
                  await o.register_gcroot(o.config.gcroots_dir, repo.key, attr, out_path)
              except GcrootRegistrationError as e:
 diff --git a/nixbot/nixbot/build_run.py b/nixbot/nixbot/build_run.py
-index 9bc9bec..85a256d 100644
+index 9bc9bec..f3b044e 100644
 --- a/nixbot/nixbot/build_run.py
 +++ b/nixbot/nixbot/build_run.py
 @@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
  
  from . import db
  from .after_build import after_build
-+from .agents.pool import AgentLostError
++from .agents.pool import AgentLeftError, AgentLostError
  from .build_scheduler import (
      AttributeResult,
      AttributeStatus,
@@ -2354,7 +2386,7 @@ index 9bc9bec..85a256d 100644
      except Exception as e:
          # Catch-all: a DB outage or GitError mid-eval would
          # otherwise wedge the build in 'evaluating' with no
-@@ -179,24 +180,55 @@ async def run_build(
+@@ -179,24 +180,63 @@ async def run_build(
          shutil.rmtree(o.gcroots_dir(build), ignore_errors=True)
  
  
@@ -2368,21 +2400,29 @@ index 9bc9bec..85a256d 100644
 +    """Run the build. With agents, a lost agent ends one attempt and
 +    the next attempt gets another agent: the derivations of the lost
 +    one are gone with its store, so the run starts at the evaluation.
-+    What was built is in the build store and is not built again."""
++    What was built is in the build store and is not built again. An
++    agent that stopped on purpose ends no attempt: an update of every
++    host must not fail the runs."""
 +    if o.agents is None:
 +        await _run_build_inner(o, event, build, worktree_path, credentials)
 +        return
 +    attempts = o.agents.config.run_attempts
-+    for attempt in range(1, attempts + 1):
++    lost = 0
++    while True:
 +        try:
 +            await _run_build_inner(o, event, build, worktree_path, credentials)
 +        except AgentLostError as e:
-+            if attempt == attempts:
++            stopped = isinstance(e, AgentLeftError)
++            if not stopped:
++                lost += 1
++            if lost == attempts:
 +                msg = f"lost the agent of the run {attempts} times, last: {e}"
 +                raise RuntimeError(msg) from e
 +            logger.warning(
-+                "agent lost, starting the run again",
-+                extra={"build_id": build.id_, "agent": str(e), "attempt": attempt},
++                "agent stopped, starting the run again"
++                if stopped
++                else "agent lost, starting the run again",
++                extra={"build_id": build.id_, "agent": str(e), "attempt": lost},
 +            )
 +            await o.reset_build_for_restart(build.id_, None)
 +            # The reset starts a new status generation.
@@ -2422,7 +2462,7 @@ index 9bc9bec..85a256d 100644
      # PR-controlled eval can fetch arbitrary flake inputs with the
      # netrc. An instance-wide token (Gitea/GitLab) would let a
      # malicious PR read any private repo on the forge. Only
-@@ -209,9 +241,9 @@ def _eval_settings(
+@@ -209,9 +249,9 @@ def _eval_settings(
          command=o.config.eval_command,
          extra_rw_paths=o.config.eval_writable_paths,
          timeout=o.config.eval_timeout,
@@ -2435,7 +2475,7 @@ index 9bc9bec..85a256d 100644
          show_trace=o.config.show_trace_on_failure,
          netrc_file=netrc_file,
          # The worktree's .git points into the central clone. The
-@@ -219,6 +251,7 @@ def _eval_settings(
+@@ -219,6 +259,7 @@ def _eval_settings(
          extra_ro_paths=[o.repos.clone_path(event.repo.key)],
          eval_systems=o.config.eval_systems,
          legacy_attr_prefix=o.config.legacy_attr_prefix,
@@ -2443,7 +2483,7 @@ index 9bc9bec..85a256d 100644
      )
  
  
-@@ -295,13 +328,19 @@ async def _prefetch_inputs(
+@@ -295,13 +336,19 @@ async def _prefetch_inputs(
      work even though the sandboxed evaluator has no SSH key (#86)."""
      try:
          async with asyncio.timeout(o.config.eval_timeout):
@@ -2470,7 +2510,7 @@ index 9bc9bec..85a256d 100644
      except TimeoutError:
          msg = (
              "prefetching flake inputs timed out after "
-@@ -361,7 +400,7 @@ async def _evaluate(  # noqa: PLR0913
+@@ -361,7 +408,7 @@ async def _evaluate(  # noqa: PLR0913
              )
  
      branch_config = BranchConfig.load(worktree_path)
@@ -2479,7 +2519,7 @@ index 9bc9bec..85a256d 100644
          await db.set_build_status(o.pool, build.id_, BuildStatus.EVALUATING)
          await _prefetch_inputs(o, build, worktree_path, branch_config, credentials)
          settings = _eval_settings(o, event, build, credentials)
-@@ -482,6 +521,10 @@ async def _reusable_eval_jobs(
+@@ -482,6 +529,10 @@ async def _reusable_eval_jobs(
      are still in the store; None means evaluate afresh."""
      if build.tree_hash is None:
          return None
@@ -2490,7 +2530,7 @@ index 9bc9bec..85a256d 100644
      source_id = await q.find_completed_eval(
          o.pool,
          project_id=build.project_id,
-@@ -662,6 +705,9 @@ class _OrchestratorExecutor:
+@@ -662,6 +713,9 @@ class _OrchestratorExecutor:
      async def build(self, job: NixEvalJobSuccess) -> BuildOutcome:
          try:
              return await self._build_inner(job)
@@ -2829,10 +2869,10 @@ index eaddda2..f04060d 100644
      unfinished_count = await q.count_unfinished_attributes(s.pool, build_id=build.id_)
 diff --git a/nixbot/nixbot/tests/agent_support.py b/nixbot/nixbot/tests/agent_support.py
 new file mode 100644
-index 0000000..61921d8
+index 0000000..c4eeb55
 --- /dev/null
 +++ b/nixbot/nixbot/tests/agent_support.py
-@@ -0,0 +1,86 @@
+@@ -0,0 +1,101 @@
 +"""Helpers for tests with agents: a pool on a loopback port and agent
 +processes as tasks of the test."""
 +
@@ -2901,6 +2941,28 @@ index 0000000..61921d8
 +
 +
 +@contextlib.asynccontextmanager
++async def stoppable_agent(
++    pool: AgentPool,
++    state_dir: Path,
++    name: str = "agent-1",
++    eval_runner: object | None = None,
++    **kwargs: Any,
++) -> AsyncIterator[Agent]:
++    """An agent connected to the pool. stop() ends it on purpose, as a
++    signal to its process does."""
++    agent = Agent(agent_config(pool, state_dir, name, **kwargs))
++    if eval_runner is not None:
++        agent.eval_runner = eval_runner  # type: ignore[assignment]
++    task = asyncio.create_task(agent.run())
++    try:
++        await wait_until(lambda: any(a.name == name for a in pool.agents()))
++        yield agent
++    finally:
++        task.cancel()
++        await asyncio.gather(task, return_exceptions=True)
++
++
++@contextlib.asynccontextmanager
 +async def running_agent(
 +    pool: AgentPool,
 +    state_dir: Path,
@@ -2909,16 +2971,9 @@ index 0000000..61921d8
 +    **kwargs: Any,
 +) -> AsyncIterator[asyncio.Task[None]]:
 +    """An agent connected to the pool. Cancel the task to lose it."""
-+    agent = Agent(agent_config(pool, state_dir, name, **kwargs))
-+    if eval_runner is not None:
-+        agent.eval_runner = eval_runner  # type: ignore[assignment]
-+    task = asyncio.create_task(agent.run())
-+    try:
-+        await wait_until(lambda: any(a.name == name for a in pool.agents()))
-+        yield task
-+    finally:
-+        task.cancel()
-+        await asyncio.gather(task, return_exceptions=True)
++    async with stoppable_agent(pool, state_dir, name, eval_runner, **kwargs) as agent:
++        assert agent.task is not None
++        yield agent.task
 diff --git a/nixbot/nixbot/tests/conftest.py b/nixbot/nixbot/tests/conftest.py
 index 61fa23d..052d078 100644
 --- a/nixbot/nixbot/tests/conftest.py
@@ -2969,10 +3024,10 @@ index 61fa23d..052d078 100644
 +    return tmp_path / "control"
 diff --git a/nixbot/nixbot/tests/test_agents.py b/nixbot/nixbot/tests/test_agents.py
 new file mode 100644
-index 0000000..8e75244
+index 0000000..a96ab58
 --- /dev/null
 +++ b/nixbot/nixbot/tests/test_agents.py
-@@ -0,0 +1,643 @@
+@@ -0,0 +1,664 @@
 +"""Agents: the wire format, the transfer of a commit, placement, and
 +what the service sees when an agent is lost."""
 +
@@ -2998,7 +3053,7 @@ index 0000000..8e75244
 +
 +from nixbot.agents.config import AgentConfig
 +from nixbot.agents.daemon import Agent, AgentRefusedError
-+from nixbot.agents.pool import AgentConnection, AgentLostError
++from nixbot.agents.pool import AgentConnection, AgentLeftError, AgentLostError
 +from nixbot.agents.remote import RemoteBuildExecutor, RemoteEvalRunner
 +from nixbot.agents.wire import (
 +    DATA_CHUNK_SIZE,
@@ -3016,7 +3071,13 @@ index 0000000..8e75244
 +from nixbot.repo_config import BranchConfig
 +from nixbot.web.metrics import _agent_metrics, _Gauges
 +
-+from .agent_support import agent_config, running_agent, running_pool, wait_until
++from .agent_support import (
++    agent_config,
++    running_agent,
++    running_pool,
++    stoppable_agent,
++    wait_until,
++)
 +from .support import git, mk_job
 +from .test_orchestrator import FakeEvalRunner
 +
@@ -3385,6 +3446,21 @@ index 0000000..8e75244
 +        assert not (tmp_path / "agent" / "runs" / lease.run).exists()
 +
 +
++async def test_an_agent_that_stops_on_purpose_says_so(
++    tmp_path: Path, upstream: Path
++) -> None:
++    clone, worktree = checkout(upstream, tmp_path)
++    async with (
++        running_pool() as pool,
++        stoppable_agent(pool, tmp_path / "agent") as agent,
++        pool.eval_slot(1, REPO, clone, worktree),
++    ):
++        agent.stop()
++        await wait_until(lambda: pool.agents() == [])
++        with pytest.raises(AgentLeftError):
++            pool.lease(1)
++
++
 +async def test_a_silent_agent_is_given_up() -> None:
 +    async with running_pool(heartbeat_interval=0.05, heartbeat_timeout=0.3) as pool:
 +        assert pool.port is not None
@@ -3658,7 +3734,7 @@ index b447041..5d35406 100644
      tmp_path: Path,
      settings: BuildSettings | None = None,
 diff --git a/nixbot/nixbot/tests/test_orchestrator.py b/nixbot/nixbot/tests/test_orchestrator.py
-index b71c12b..578dbca 100644
+index b71c12b..05b6baa 100644
 --- a/nixbot/nixbot/tests/test_orchestrator.py
 +++ b/nixbot/nixbot/tests/test_orchestrator.py
 @@ -17,6 +17,7 @@ from nixbot_effects import EffectError, EventEffectMeta
@@ -3687,7 +3763,7 @@ index b71c12b..578dbca 100644
  from nixbot.recovery import fail_interrupted_effects
  from nixbot.work_queue import WorkItem, WorkQueue
  
-+from .agent_support import running_agent, running_pool, wait_until
++from .agent_support import running_agent, running_pool, stoppable_agent, wait_until
  from .support import (
      FakeCache,
      FakeEffects,
@@ -3699,7 +3775,7 @@ index b71c12b..578dbca 100644
      from nixbot.db import BuildRecord
      from nixbot.executor import LogWriter
      from nixbot.models import NixEvalJobSuccess
-@@ -2932,3 +2940,140 @@ async def test_reuse_with_missing_output_still_post_processes(
+@@ -2932,3 +2940,172 @@ async def test_reuse_with_missing_output_still_post_processes(
      assert await pool.fetchval(
          "SELECT count(*) FROM work_queue WHERE kind = 'refresh-schedules'"
      )
@@ -3840,6 +3916,38 @@ index b71c12b..578dbca 100644
 +        )
 +        assert row["status"] == BuildStatus.FAILED
 +        assert "lost the agent of the run 2 times" in row["error"]
++
++
++@pytest.mark.usefixtures("agent_nix")
++async def test_agents_that_stop_on_purpose_do_not_fail_a_build(
++    pool: asyncpg.Pool, make_env: EnvFactory, upstream: Path, tmp_path: Path
++) -> None:
++    sha = add_commit(upstream, "stopped")
++    orchestrator, _, project = await make_env(
++        FakeEvalRunner([]), FakeExecutor(), "stopped"
++    )
++    # One attempt: a single lost agent would fail the build.
++    async with running_pool(run_attempts=1) as agents:
++        use_agents(orchestrator, agents, tmp_path)
++        run = asyncio.create_task(
++            orchestrator.handle_change_event(
++                ChangeEvent(repo=project, branch="main", commit_sha=sha)
++            )
++        )
++        for stop in (1, 2):
++            runner = FakeEvalRunner([mk_job("a")], block=asyncio.Event())
++            async with stoppable_agent(
++                agents, tmp_path / f"agent-{stop}", eval_runner=runner
++            ) as agent:
++                await wait_started(runner.started, run)
++                agent.stop()
++                await wait_until(lambda: agents.agents() == [])
++        async with running_agent(
++            agents, tmp_path / "agent-3", eval_runner=FakeEvalRunner([mk_job("a")])
++        ):
++            build = await run
++        assert build is not None
++        assert await build_outcome(pool, build.id_) == (BuildStatus.SUCCEEDED, None)
 diff --git a/nixbot/nixbot/tests/test_races.py b/nixbot/nixbot/tests/test_races.py
 index f20b8b8..286d4af 100644
 --- a/nixbot/nixbot/tests/test_races.py
