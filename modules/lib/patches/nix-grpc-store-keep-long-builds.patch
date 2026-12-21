@@ -1,0 +1,180 @@
+diff --git a/src/daemon/dispatcher.cc b/src/daemon/dispatcher.cc
+index d412013..599ac2c 100644
+--- a/src/daemon/dispatcher.cc
++++ b/src/daemon/dispatcher.cc
+@@ -706,7 +706,7 @@ void Dispatcher::onWant(Client & client, const nix::remote::Want & want, bool ca
+ // Under the lock.
+ void Dispatcher::onCancel(Client & client, const nix::remote::Cancel & cancel)
+ {
+-    if (auto wid = core.cancel(client.id, cancel.drv_path())) {
++    if (auto wid = core.cancel(client.id, cancel.drv_path()); wid && !core.keeps(cancel.drv_path())) {
+         revokeOn(*wid, cancel.drv_path());
+     }
+ }
+diff --git a/src/daemon/main.cc b/src/daemon/main.cc
+index 650fc82..2632098 100644
+--- a/src/daemon/main.cc
++++ b/src/daemon/main.cc
+@@ -1082,8 +1082,21 @@ public:
+         nix::remote::Done::Outcome & outcome,
+         std::vector<std::pair<std::string, uint64_t>> & outputs) -> grpc::Status
+     {
++        // A build that ran so long when its last client left runs to its end,
++        // as the scheduler expects: the next client finds it here or in the cache.
++        constexpr std::chrono::seconds keepAfter{60};
++        auto const began = std::chrono::steady_clock::now();
++        // Decided once, at the first look after the last client left. Two threads look.
++        enum class Left : uint8_t { no, early, late };
++        std::atomic<Left> left{Left::no};
+         auto const cancelled = [&] -> bool {
+-            return (caller.gone() && shared.attached == 0) || shared.revoked || stopSignal >= nixgrpc::kCancelBuilds;
++            if (caller.gone() && shared.attached == 0) {
++                auto unknown = Left::no;
++                left.compare_exchange_strong(
++                    unknown, std::chrono::steady_clock::now() - began >= keepAfter ? Left::late : Left::early);
++            }
++            return (left == Left::early && shared.attached == 0) || shared.revoked
++                   || stopSignal >= nixgrpc::kCancelBuilds;
+         };
+         nixgrpc::Metrics::Phase phase(metrics, "BuildDerivation", "substitute");
+         // Roots inputs and outputs until publish is done.
+diff --git a/src/daemon/scheduler.hh b/src/daemon/scheduler.hh
+index 71455b6..4903bd9 100644
+--- a/src/daemon/scheduler.hh
++++ b/src/daemon/scheduler.hh
+@@ -572,6 +572,7 @@ struct Entry
+     double cpHint = 0;
+     bool unplaceable = false; // as last told to the followers
+     double holdDueMs = 0;     // when its latest hold ends
++    double placedMs = 0;      // when it got its worker; 0 for one that a worker reported
+     std::vector<WorkerId> givers; // could not run it, latest last
+ };
+ 
+@@ -702,6 +703,7 @@ public:
+     // Caller handled the cache-hit case already.
+     auto want(ClientId client, WantInfo info, double nowMs) -> WantResult
+     {
++        heardMs = std::max(heardMs, nowMs);
+         auto const drv = drvId(info.drvPath);
+         auto const cpHintMs = info.cpHintMs;
+         auto & slot = entries.at(drv);
+@@ -817,6 +819,7 @@ public:
+     // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): who, then when.
+     void clientGone(ClientId client, double nowMs)
+     {
++        heardMs = std::max(heardMs, nowMs);
+         if (auto const iter = follows.find(client); iter != follows.end()) {
+             auto const drvs = std::move(iter->second);
+             follows.erase(iter);
+@@ -999,6 +1002,23 @@ public:
+ 
+     // How long a placed drv waits for a client or worker whose stream broke.
+     static constexpr double holdMs = 60'000;
++    // A build that ran so long when its last client left runs to its end: the
++    // next push or rebase of the same change asks for it again, and then
++    // finds it in progress or in the cache.
++    static constexpr double keepMs = 60'000;
++
++    // The build of the drv ran long enough at `leftMs` to keep it.
++    [[nodiscard]] auto keeps(const Entry & ent, double leftMs) const -> bool
++    {
++        return ent.worker != noWorker && leftMs - ent.placedMs >= keepMs;
++    }
++
++    // For a client that says it wants the drv no more.
++    [[nodiscard]] auto keeps(std::string_view drvPath) const -> bool
++    {
++        auto const found = findDrv(drvPath);
++        return found && entries.at(*found) && keeps(*entries.at(*found), heardMs);
++    }
+ 
+     // Its drvs are held for its return: a worker that only lost its session
+     // is still building them, and its Hello says which.
+@@ -1015,9 +1035,10 @@ public:
+ 
+     // Ends the holds that are due. A drv whose worker did not return is
+     // queued again, and true is returned. One whose client did not return is
+-    // added to `revokes`.
++    // added to `revokes`, unless its build is kept.
+     auto expire(double nowMs, std::vector<std::pair<WorkerId, std::string>> & revokes) -> bool
+     {
++        heardMs = std::max(heardMs, nowMs);
+         bool requeued = false;
+         while (!holds.empty() && holds.front().dueMs <= nowMs) {
+             auto const held = holds.front();
+@@ -1032,7 +1053,7 @@ public:
+                 std::erase(wkr.running, held.drv);
+                 unplace(held.drv);
+                 requeued = true;
+-            } else if (slot->followers.empty()) {
++            } else if (slot->followers.empty() && !keeps(*slot, held.dueMs - holdMs)) {
+                 revokes.emplace_back(slot->worker, slot->drvPath);
+             }
+         }
+@@ -1345,6 +1366,8 @@ private:
+         uint64_t assignId;
+     };
+     std::deque<Hold> holds; // by due time
++    // The latest time that a caller gave: when a drv gets its worker.
++    double heardMs = 0;
+ 
+     // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): what, then when.
+     void hold(DrvId drv, double nowMs)
+@@ -1459,6 +1482,7 @@ private:
+         }
+         place(*slot, *wid);
+         slot->assignId = ++lastAssignId;
++        slot->placedMs = heardMs;
+         workers.at(*wid).running.push_back(drv);
+         refreshFree(*wid);
+         out.push_back(Assign{.drv = drv, .worker = *wid, .assignId = slot->assignId, .clients = slot->followers});
+diff --git a/tests/scheduler-test.cc b/tests/scheduler-test.cc
+index bbf5d28..6a11591 100644
+--- a/tests/scheduler-test.cc
++++ b/tests/scheduler-test.cc
+@@ -268,6 +268,37 @@ void testCancelAndClientGone()
+     assert(!shard.cancel(9, "nope.drv"));
+ }
+ 
++// A build that ran for some time when its last client left runs to its end,
++// and the next client that wants it joins it.
++void testLongBuildIsKept()
++{
++    Core shard;
++    std::vector<Assign> out;
++    auto const w0 = hello(shard, "w0", 1);
++    shard.want(1, {.drvPath = "a.drv", .inputs = {}, .system = "x", .features = {}, .cpHintMs = 0}, 1000);
++    shard.dispatch(out);
++    assert(out.size() == 1);
++    Revokes revokes;
++    shard.clientGone(1, 1000 + Core::keepMs);
++    shard.expire(1000 + Core::keepMs + Core::holdMs, revokes);
++    assert(revokes.empty());
++    auto const again =
++        shard.want(2, {.drvPath = "a.drv", .inputs = {}, .system = "x", .features = {}, .cpHintMs = 0}, 1000 + 2 * Core::keepMs);
++    assert(again.assigned && again.assigned->first == w0 && again.assigned->second == out[0].assignId);
++    // A client that says it wants the build no more does not end it either.
++    assert(shard.cancel(2, "a.drv") && shard.keeps("a.drv"));
++
++    // A build that just started ends with its client.
++    shard.want(3, {.drvPath = "b.drv", .inputs = {}, .system = "x", .features = {}, .cpHintMs = 0}, 500'000);
++    auto const w1 = hello(shard, "w1", 1);
++    out.clear();
++    shard.dispatch(out);
++    assert(out.size() == 1 && out[0].worker == w1);
++    shard.clientGone(3, 500'000 + Core::keepMs - 1);
++    shard.expire(500'000 + Core::keepMs - 1 + Core::holdMs, revokes);
++    assert(revokes.size() == 1 && revokes[0].first == w1 && revokes[0].second == "b.drv");
++}
++
+ void testDraining()
+ {
+     Core shard;
+@@ -785,6 +816,7 @@ try {
+     testHelloReconciles();
+     testHelloSupersedes();
+     testCancelAndClientGone();
++    testLongBuildIsKept();
+     testRunningFollowsTheWorker();
+     testDraining();
+     testFeatures();

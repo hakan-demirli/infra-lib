@@ -264,6 +264,7 @@ pkgs.testers.runNixOSTest {
     ''
       import json
       import re
+      import time
 
       store = "${nodes.control.services.cluster-nix-farm.storeUrl}"
       workers = {
@@ -294,6 +295,12 @@ pkgs.testers.runNixOSTest {
       def start_build(tag, seconds):
           control.succeed(
               f"({build_command(tag, seconds)} > /tmp/{tag}.out 2> /tmp/{tag}.err; echo $? > /tmp/{tag}.status) > /dev/null 2>&1 &"
+          )
+
+      # Like start_build, with the process of the client in a file.
+      def start_client(tag, seconds):
+          control.succeed(
+              f"({build_command(tag, seconds)} > /tmp/{tag}.out 2> /tmp/{tag}.err & echo $! > /tmp/{tag}.pid) > /dev/null 2>&1"
           )
 
       def finish_build(tag):
@@ -382,6 +389,22 @@ pkgs.testers.runNixOSTest {
               " /var/cache/nix-grpc-daemon/build-memory.json",
               timeout=90,
           )
+
+      with subtest("a build that ran for a minute runs to its end when its client leaves, and the next client joins it"):
+          start_client("kept", 120)
+          builder = assigned_worker("kept")
+          wait_until_building(builder)
+          control.sleep(70)
+          control.succeed("kill $(cat /tmp/kept.pid)")
+          control.sleep(5)
+          builder.succeed("ps -eo user= | grep -q '^nixbld'")
+          joined = time.monotonic()
+          assert build("kept", seconds=120) == {boot_id(builder)}
+          assert time.monotonic() - joined < 100, time.monotonic() - joined
+          assignments = control.succeed(
+              "journalctl -u nix-grpc-daemon -o cat | grep 'event=assigned' | grep -c -- 'farm-kept-0'"
+          )
+          assert assignments.strip() == "1", assignments
 
       with subtest("independent builds run on more than one builder"):
           ran_on = build("spread", seconds=10, count=6)
