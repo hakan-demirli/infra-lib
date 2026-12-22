@@ -921,6 +921,12 @@ in
       })
 
       (mkIf cfg.scheduler.enable {
+        # A switch stops a changed unit, loads the new units and starts it.
+        # Between the first two, the storage node starts the daemon again
+        # with the old unit, and the switch then finds it in operation. So
+        # the switch restarts the daemon in one step after the load.
+        systemd.services.nix-grpc-daemon.stopIfChanged = false;
+
         services = {
           nix-grpc-daemon.advertise = schedulerAddress;
 

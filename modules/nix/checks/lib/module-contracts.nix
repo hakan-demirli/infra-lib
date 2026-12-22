@@ -877,6 +877,8 @@ let
       && nixFarmScheduler.services.niks3.s3.accessKeyFile == "/var/lib/nix-farm-storage-key/access-key"
       && lib.elem "niks3.service" nixFarmScheduler.systemd.services.nix-farm-storage-key.requiredBy
       && !nixFarmScheduler.system.nixBuilds.enable
+      && !nixFarmScheduler.systemd.services.nix-grpc-daemon.stopIfChanged
+      && nixFarmBuilder.systemd.services.nix-grpc-daemon.reloadIfChanged
       && !(nixFarmScheduler.systemd.services ? nix-farm-address);
     nix-farm-builder-takes-its-slots-from-the-limits-of-the-host =
       let
