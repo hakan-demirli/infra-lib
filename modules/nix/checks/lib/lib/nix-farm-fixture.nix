@@ -29,6 +29,7 @@ in
       seconds ? "0",
       count ? "1",
       megabytes ? "0",
+      chain ? "0",
     }:
     let
       wait = if seconds == "0" then "" else "read -t ''${seconds} wait < /dev/zero; ";
@@ -50,8 +51,20 @@ in
             "''${hold}''${wait}read id < /proc/sys/kernel/random/boot_id; echo $id > $out"
           ];
         };
+      # A build that needs the output of another build.
+      after =
+        input:
+        derivation {
+          name = "farm-''${tag}-after";
+          system = builtins.currentSystem;
+          builder = "/bin/sh";
+          args = [
+            "-c"
+            "read first < ''${input}; read id < /proc/sys/kernel/random/boot_id; echo $first $id > $out"
+          ];
+        };
     in
-    builtins.genList one (builtins.fromJSON count)
+    if chain == "1" then [ (after (one 0)) ] else builtins.genList one (builtins.fromJSON count)
   '';
 
   # A member of a farm with the scheduler on one host and the builds and the

@@ -1,0 +1,24 @@
+diff --git a/src/daemon/backend.cc b/src/daemon/backend.cc
+index 6ec0669..33ed6fb 100644
+--- a/src/daemon/backend.cc
++++ b/src/daemon/backend.cc
+@@ -47,7 +47,9 @@
+ namespace nixgrpc {
+ 
+ namespace {
+-// No build hook: it would bypass the scheduler.
++// No build hook: it would bypass the scheduler. No substitutes: the client and
++// the scheduler found no cache with the outputs, and the inputs are here
++// already. A cache that does not answer then cannot stop the build.
+ void buildLocally(Backend::Conn & conn, Backends::Limits limits, unsigned cores)
+ {
+     constexpr uint64_t off = 0;
+@@ -55,7 +57,7 @@ void buildLocally(Backend::Conn & conn, Backends::Limits limits, unsigned cores)
+     conn.to << nix::WorkerProto::Op::SetOptions << off /* keepFailed */ << off /* keepGoing */
+             << off /* tryFallback */ << off /* verbosity */ << yes /* maxBuildJobs */
+             << limits.maxSilentTime << yes << off /* verbosity */ << off << off
+-            << uint64_t{cores} << yes /* useSubstitutes */;
++            << uint64_t{cores} << off /* useSubstitutes */;
+     std::map<std::string, std::string> const overrides{
+         {"builders", ""}, {"timeout", std::to_string(limits.buildTimeout)}};
+     conn.to << overrides.size();

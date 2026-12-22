@@ -7,5 +7,6 @@ pkgs:
       ./patches/nix-grpc-store-inputs-in-one-call.patch
       ./patches/nix-grpc-store-keep-long-builds.patch
       ./patches/nix-grpc-store-rooms.patch
+      ./patches/nix-grpc-store-build-without-substitutes.patch
     ];
   })

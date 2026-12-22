@@ -43,6 +43,15 @@ let
     builderHosts = workers;
   };
 
+  # A cache next to the farm cache, as the cache of a deploy host is. It has
+  # no paths, and the test stops it.
+  otherCachePort = 5101;
+  otherCache = pkgs.writeTextDir "nix-cache-info" ''
+    StoreDir: /nix/store
+    WantMassQuery: 1
+    Priority: 50
+  '';
+
   # The farm takes its hosts from its options, and its CI modules need the
   # host before the configuration exists. So only the Slurm module gets the
   # inventory of the node.
@@ -107,6 +116,11 @@ pkgs.testers.runNixOSTest {
 
       environment.systemPackages = [ pkgs.jq ];
 
+      systemd.services.other-cache = {
+        wantedBy = [ "multi-user.target" ];
+        serviceConfig.ExecStart = "${lib.getExe pkgs.python3} -m http.server --directory ${otherCache} ${toString otherCachePort}";
+      };
+
       virtualisation.memorySize = 3072;
     };
   }
@@ -134,6 +148,16 @@ pkgs.testers.runNixOSTest {
           minFreeGiB = 1;
         };
         storage.enable = true;
+      };
+
+      # The builders also use the other cache. Nix goes on without a cache
+      # that fails, as on the hosts of the fleet.
+      nix.settings = {
+        substituters = lib.mkOverride 40 [
+          config.services.cluster-nix-farm.cacheUrl
+          "http://control:${toString otherCachePort}?priority=50"
+        ];
+        fallback = true;
       };
 
       virtualisation.memorySize = 2560;
@@ -293,6 +317,19 @@ pkgs.testers.runNixOSTest {
               f"{scheduler} | grep 'event=room_asked ' | tail -n {asked} | grep -E 'memory_mib=(512|768|1024) '"
           )
           assert len(usage_of("many")) == 4
+
+      with subtest("a build with an input does not stop when a cache that the builders know stops to answer"):
+          # A builder that knows a cache asks it for paths and no more if it is there.
+          for worker in workers:
+              worker.succeed("nix store info --store 'http://control:${toString otherCachePort}'")
+          control.succeed("systemctl stop other-cache.service")
+          worker1.fail("curl -sf -m 5 http://control:${toString otherCachePort}/nix-cache-info")
+          command = f"{build_command('chain')} --argstr chain 1"
+          [output] = control.succeed(f"{command} 2> /tmp/chain.err || {{ cat /tmp/chain.err >&2; false; }}").split()
+          control.succeed(f"nix-store --realise {output} > /dev/null")
+          ran_on = control.succeed(f"cat {output}").split()
+          assert len(ran_on) == 2 and set(ran_on) <= worker_ids, ran_on
+          control.fail("grep -q 'asking the scheduler again' /tmp/chain.err")
 
       with subtest("the history of the scheduler outlives its restart"):
           control.succeed("systemctl restart nix-grpc-daemon.service")
