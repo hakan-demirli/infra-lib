@@ -18,6 +18,7 @@
   impermanence-rollback = import ./impermanence-rollback.nix { inherit pkgs self inputs; };
   boot-policy = import ./boot-policy.nix { inherit pkgs self inputs; };
   boot-assessment = import ./boot-assessment.nix { inherit pkgs self; };
+  boot-path-contract = import ./boot-path-contract.nix { inherit pkgs self inputs; };
   fleet-upgrade = import ./fleet-upgrade.nix { inherit pkgs self; };
   fleet-upgrade-push = import ./fleet-upgrade-push.nix { inherit pkgs self; };
   slurm-switch-keeps-jobs = import ./slurm-switch-keeps-jobs.nix { inherit pkgs; };

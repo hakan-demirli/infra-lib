@@ -60,6 +60,7 @@ let
     (libRoot + "/modules/common/overlays.nix")
     (libRoot + "/modules/common/oci-security-list.nix")
     (libRoot + "/modules/system/boot")
+    (libRoot + "/modules/system/boot-path.nix")
     (libRoot + "/modules/system/impermanence.nix")
     (libRoot + "/modules/system/ephemeral-root.nix")
     (libRoot + "/modules/system/disk-encryption.nix")
