@@ -98,6 +98,7 @@ let
       lib.hasInfix "install -d -m 1777 /scratch/tmp/opencode" prepare.script
       && lib.hasInfix "-o 1000 -g users /scratch/test-user" prepare.script;
     scratch-is-scrubbed = lib.elem "/scratch" scratch.services.btrfs.autoScrub.fileSystems;
+    metrics-need-the-node-exporter = !scratch.systemd.services ? fleet-local-storage-metrics;
   };
 
   failures = lib.attrNames (lib.filterAttrs (_: passed: !passed) checks);

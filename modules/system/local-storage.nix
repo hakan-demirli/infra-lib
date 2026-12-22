@@ -1,4 +1,5 @@
 {
+  config,
   lib,
   pkgs,
   utils,
@@ -16,6 +17,46 @@ let
   );
   persistentTmpPaths = map (name: "/tmp/${name}") persistentTmp;
   persistentTmpMounts = map (path: "${utils.escapeSystemdPath path}.mount") persistentTmpPaths;
+
+  exportsMetrics = config.services.prometheus.exporters.node.enable;
+  metricsDirectory = "/var/lib/prometheus-node-exporter-textfiles";
+  metricsCollector = pkgs.writeShellApplication {
+    name = "collect-fleet-local-storage";
+    runtimeInputs = [
+      pkgs.coreutils
+      pkgs.util-linux
+    ];
+    text = ''
+      mkdir -p ${metricsDirectory}
+      output="$(mktemp ${metricsDirectory}/fleet-local-storage.prom.XXXXXX)"
+      trap 'rm -f "$output"' EXIT
+
+      {
+        printf '%s\n' '# HELP fleet_local_storage_disk_present Whether the declared local storage disk is attached.'
+        printf '%s\n' '# TYPE fleet_local_storage_disk_present gauge'
+        present=0
+        if [[ -b ${lib.escapeShellArg scratchDisk} ]]; then
+          present=1
+        fi
+        printf 'fleet_local_storage_disk_present{host="%s",disk="%s"} %s\n' \
+          ${lib.escapeShellArg host.id} ${lib.escapeShellArg (baseNameOf scratchDisk)} "$present"
+        printf '%s\n' '# HELP fleet_local_storage_mounted Whether a declared local storage path is mounted.'
+        printf '%s\n' '# TYPE fleet_local_storage_mounted gauge'
+        for path in ${lib.escapeShellArgs ([ "/scratch" ] ++ persistentTmpPaths)}; do
+          mounted=0
+          if mountpoint -q "$path"; then
+            mounted=1
+          fi
+          printf 'fleet_local_storage_mounted{host="%s",mountpoint="%s"} %s\n' \
+            ${lib.escapeShellArg host.id} "$path" "$mounted"
+        done
+      } > "$output"
+
+      chmod 0644 "$output"
+      mv "$output" ${metricsDirectory}/fleet-local-storage.prom
+      trap - EXIT
+    '';
+  };
 in
 {
   config = lib.mkIf (scratchDisk != null) {
@@ -88,6 +129,23 @@ in
               install -d -m 0700 -o ${toString user.uid} -g users /scratch/${user.username}
             '') users}
           '';
+        };
+
+        fleet-local-storage-metrics = lib.mkIf exportsMetrics {
+          description = "Export the state of the declared local storage disk";
+          serviceConfig = {
+            Type = "oneshot";
+            ExecStart = lib.getExe metricsCollector;
+          };
+        };
+      };
+
+      timers.fleet-local-storage-metrics = lib.mkIf exportsMetrics {
+        wantedBy = [ "timers.target" ];
+        timerConfig = {
+          OnBootSec = "1m";
+          OnUnitActiveSec = "5m";
+          Unit = "fleet-local-storage-metrics.service";
         };
       };
 
