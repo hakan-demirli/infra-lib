@@ -37,6 +37,9 @@
   local-storage-contract = import ./local-storage-contract.nix {
     inherit pkgs self inputs;
   };
+  local-storage-vm = import ./local-storage-vm.nix {
+    inherit pkgs self inputs;
+  };
   home-storage-contract = import ./home-storage-contract.nix {
     inherit pkgs self inputs;
   };

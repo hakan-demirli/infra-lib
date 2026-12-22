@@ -488,25 +488,22 @@ let
     h:
     let
       s = h.local_storage;
-      disks = filter (disk: disk != null) [
-        s.tmp.disk
-        s.scratch.disk
-      ];
-      hasDisk = disks != [ ];
+      disk = s.scratch.disk;
+      hasDisk = disk != null;
     in
     concatLists [
       (optional (
         hasDisk && h.hardware.os != "linux"
-      ) "host '${h.id}' declares local_storage disks but is not a Linux host")
+      ) "host '${h.id}' declares a local_storage disk but is not a Linux host")
       (optional (
         hasDisk && (h.disko == null || !h.disko.managed)
-      ) "host '${h.id}' declares local_storage disks while disko.managed=false")
+      ) "host '${h.id}' declares a local_storage disk while disko.managed=false")
       (optional (
-        h.disko != null && elem h.disko.root_disk disks
+        hasDisk && h.disko != null && h.disko.root_disk == disk
       ) "host '${h.id}' uses its disko.root_disk as a local_storage disk")
-      (optional (any (
-        disk: elem disk (map (osd: osd.path) h.ceph.osd_disks)
-      ) disks) "host '${h.id}' uses a ceph.osd_disks path as a local_storage disk")
+      (optional (
+        hasDisk && elem disk (map (osd: osd.path) h.ceph.osd_disks)
+      ) "host '${h.id}' uses a ceph.osd_disks path as a local_storage disk")
       (optional (
         s.scratch.disk == null && s.persistent_tmp != [ ]
       ) "host '${h.id}' sets local_storage.persistent_tmp without local_storage.scratch.disk")

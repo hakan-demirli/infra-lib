@@ -723,8 +723,8 @@ let
       };
     };
 
-    local-storage-accepts-separate-disks = {
-      desc = "local_storage accepts separate by-id disks for /tmp and /scratch";
+    local-storage-accepts-scratch-disk = {
+      desc = "local_storage accepts a by-id disk for /scratch";
       expectFail = false;
       files = {
         "users/inventory-user.nix" = validUser "inventory-user";
@@ -736,7 +736,6 @@ let
             managed = true;
           };
           local_storage = {
-            tmp.disk = "/dev/disk/by-id/test-tmp-disk";
             scratch.disk = "/dev/disk/by-id/test-scratch-disk";
             persistent_tmp = [ "opencode" ];
           };
@@ -744,9 +743,9 @@ let
       };
     };
 
-    local-storage-accepts-shared-disk = {
-      desc = "local_storage accepts one disk for both /tmp and /scratch";
-      expectFail = false;
+    local-storage-rejects-tmp-disk = {
+      desc = "local_storage cannot put /tmp on a disk";
+      expectFail = true;
       files = {
         "users/inventory-user.nix" = validUser "inventory-user";
         "deployment-roles/compute-role.nix" = validDeploymentRole "compute-role";
@@ -756,10 +755,7 @@ let
             layout = "ext4-single";
             managed = true;
           };
-          local_storage = {
-            tmp.disk = "/dev/disk/by-id/test-scratch-disk";
-            scratch.disk = "/dev/disk/by-id/test-scratch-disk";
-          };
+          local_storage.tmp.disk = "/dev/disk/by-id/test-tmp-disk";
         '';
       };
     };
@@ -776,29 +772,12 @@ let
             layout = "ext4-single";
             managed = true;
           };
-          local_storage.tmp.disk = "/dev/nvme1n1";
+          local_storage.scratch.disk = "/dev/nvme1n1";
         '';
       };
     };
 
-    local-storage-rejects-root-disk-for-tmp = {
-      desc = "local_storage.tmp.disk must not be the root disk";
-      expectFail = true;
-      files = {
-        "users/inventory-user.nix" = validUser "inventory-user";
-        "deployment-roles/compute-role.nix" = validDeploymentRole "compute-role";
-        "hosts/lab/h-storage.nix" = validHost "h-storage" ''
-          disko = {
-            root_disk = "/dev/disk/by-id/test-root-disk";
-            layout = "ext4-single";
-            managed = true;
-          };
-          local_storage.tmp.disk = "/dev/disk/by-id/test-root-disk";
-        '';
-      };
-    };
-
-    local-storage-rejects-root-disk-for-scratch = {
+    local-storage-rejects-root-disk = {
       desc = "local_storage.scratch.disk must not be the root disk";
       expectFail = true;
       files = {
@@ -844,10 +823,7 @@ let
             layout = "ext4-single";
             managed = true;
           };
-          local_storage = {
-            tmp.disk = "/dev/disk/by-id/test-tmp-disk";
-            persistent_tmp = [ "opencode" ];
-          };
+          local_storage.persistent_tmp = [ "opencode" ];
         '';
       };
     };

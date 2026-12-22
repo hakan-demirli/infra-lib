@@ -642,21 +642,13 @@ let
       disk = mkOption {
         type = nullOr diskById;
         default = null;
-        description = ''
-          Disk for this role. Both roles can name the same disk; they
-          then share one filesystem. The host boots without the disk.
-        '';
+        description = "Disk for this role. The host boots without the disk.";
       };
     };
   };
 
   hostLocalStorage = submodule {
     options = {
-      tmp = mkOption {
-        type = localStorageRole;
-        default = { };
-        description = "Disk for /tmp. The boot resets it. Without a disk, /tmp stays on the root disk.";
-      };
       scratch = mkOption {
         type = localStorageRole;
         default = { };
