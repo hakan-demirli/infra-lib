@@ -11,53 +11,168 @@ let
   spec = if host == null then null else host.nix_builds or null;
   directory = "/run/nix-builds";
 
-  # A unit for each power of two below half of memoryMib, and one for that
-  # half: one build does not keep all others out.
-  unitsMib =
-    let
-      largest = cfg.memoryMib / 2;
-      below = mib: lib.optionals (mib < largest) ([ mib ] ++ below (mib * 2));
-    in
-    below 256 ++ [ largest ];
-  unitName = unit: "nix-build-${toString unit.memoryMib}";
+  # The Nix daemon of a build gets what the Nix daemon of the host gets.
+  daemonEnvironment = lib.concatStringsSep "\n" (
+    lib.mapAttrsToList (name: value: "export ${name}=${lib.escapeShellArg (toString value)}") (
+      lib.filterAttrs (_: value: value != null) config.systemd.services.nix-daemon.environment
+    )
+  );
 
-  # The client names its build in the first line. After that line the
-  # connection carries the protocol of the Nix daemon.
-  startBuild = pkgs.writeShellApplication {
-    name = "nix-build-start";
-    runtimeInputs = [ config.nix.package ];
-    text = ''
-      IFS= read -r name
-      if [[ ! $name =~ ^[A-Za-z0-9._-]{1,128}$ ]]; then
-        echo "nix-build-start: the client sent no usable name for its build" >&2
-        exit 64
-      fi
-      printf '%s' "$name" > ${directory}/units/"$1"
-      exec nix-daemon --stdio
-    '';
-  };
-
-  reportBuild = pkgs.writeShellApplication {
-    name = "nix-build-report";
+  # One build in a room. The client names its build and the memory of the
+  # build in the first line. After that line the connection carries the
+  # protocol of the Nix daemon.
+  roomBuild = pkgs.writeShellApplication {
+    name = "nix-build-room-build";
     runtimeInputs = [
       pkgs.coreutils
       pkgs.findutils
       pkgs.gawk
     ];
     text = ''
-      [[ -e ${directory}/units/$1 ]] || exit 0
-      name=$(< ${directory}/units/"$1")
-      rm -f ${directory}/units/"$1"
-      cgroup=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)
+      room=$1
+      if ! IFS=' ' read -r -t 30 name memory; then
+        echo "nix-build-room: the client sent no line" >&2
+        exit 64
+      fi
+      if [[ ! $name =~ ^[A-Za-z0-9._-]{1,128}$ || ! $memory =~ ^[0-9]{1,15}$ ]]; then
+        echo "nix-build-room: the client sent no usable name and memory for its build" >&2
+        exit 64
+      fi
+
+      # The kernel counts the build apart from the others of the room, and
+      # ends all of it when it takes more than its memory.
+      cgroup=$room/build-$name
+      mkdir "$cgroup"
+      echo "$memory" > "$cgroup/memory.max"
+      echo 0 > "$cgroup/memory.swap.max"
+      echo 1 > "$cgroup/memory.oom.group"
+
+      status=0
+      (
+        echo "$BASHPID" > "$cgroup/cgroup.procs" || exit 70
+        echo 0 > /proc/self/oom_score_adj || exit 70
+        ${daemonEnvironment}
+        ulimit -n 1048576
+        # Each build has its own user and the kernel counts for each user.
+        ulimit -u ${toString cfg.tasksPerBuild}
+        # The resource manager of the room does not see this process: it ends with the room.
+        exec ${pkgs.util-linux}/bin/setpriv --pdeathsig KILL ${config.nix.package}/bin/nix-daemon --stdio
+      ) || status=$?
+      # The client reads the end of its connection now, and its result after that.
+      exec <&- >&-
+
+      # The kernel counts for the build only the times that its own limit left no memory.
+      peak=$(< "$cgroup/memory.peak")
+      hits=$(awk '/^oom /{print $2}' "$cgroup/memory.events.local")
+      kills=$(awk '/^oom_kill /{print $2}' "$cgroup/memory.events")
+      cpu=$(awk '/^usage_usec /{print $2}' "$cgroup/cpu.stat")
+      if ((kills > 0)); then
+        result=oom-kill
+      elif ((status == 0)); then
+        result=success
+      else
+        result=failure
+      fi
       umask 027
       # A client that is gone does not read its result.
-      find ${directory}/results -type f -mmin +10 -delete
-      # The kernel counts for the unit only the times that the limit of the unit left no memory.
+      find ${cfg.buildResults} -type f -mmin +10 -delete
       printf '{"result":"%s","memory_peak":%s,"memory_limit_hits":%s,"cpu_usec":%s}\n' \
-        "$SERVICE_RESULT" "$(< "$cgroup/memory.peak")" "$(awk '/^oom /{print $2}' "$cgroup/memory.events.local")" \
-        "$(awk '/^usage_usec /{print $2}' "$cgroup/cpu.stat")" \
-        > ${directory}/results/."$name"
-      mv ${directory}/results/."$name" ${directory}/results/"$name"
+        "$result" "$peak" "$hits" "$cpu" > ${cfg.buildResults}/."$name"
+      mv ${cfg.buildResults}/."$name" ${cfg.buildResults}/"$name"
+
+      # A process that the build left behind keeps the kernel from the removal.
+      echo 1 > "$cgroup/cgroup.kill"
+      for _ in $(seq 50); do
+        if rmdir "$cgroup" 2> /dev/null; then
+          break
+        fi
+        sleep 0.1
+      done
+    '';
+  };
+
+  # The end of a room: its builds, their control groups and its directory.
+  # The room runs it when it ends, and the resource manager when it ended the room.
+  roomEnd = pkgs.writeShellApplication {
+    name = "nix-build-room-end";
+    runtimeInputs = [ pkgs.coreutils ];
+    text = ''
+      if [[ $# -ne 1 || ! $1 =~ ^[0-9]{1,18}$ ]]; then
+        echo "usage: nix-build-room-end ID" >&2
+        exit 64
+      fi
+      directory=${cfg.rooms}/$1
+      if [[ -r $directory/cgroup ]]; then
+        cgroup=$(< "$directory/cgroup")
+        for build in "$cgroup"/build-*; do
+          if [[ ! -d $build ]]; then
+            continue
+          fi
+          echo 1 > "$build/cgroup.kill" 2> /dev/null || true
+          for _ in $(seq 50); do
+            if rmdir "$build" 2> /dev/null; then
+              break
+            fi
+            sleep 0.1
+          done
+        done
+      fi
+      rm -rf "$directory"
+    '';
+  };
+
+  # A room: a share of the host that a resource manager gave for builds. Each
+  # connection to its socket is one build.
+  room = pkgs.writeShellApplication {
+    name = "nix-build-room";
+    runtimeInputs = [
+      pkgs.coreutils
+      config.systemd.package
+    ];
+    text = ''
+      if [[ $# -ne 4 || ! $1 =~ ^[0-9]{1,18}$ || ! $2 =~ ^[0-9]{1,15}$ || ! $3 =~ ^[0-9]{1,4}$ || $4 != /sys/fs/cgroup/* || ! -d $4 ]]; then
+        echo "usage: nix-build-room ID MEMORY-BYTES CPUS CONTROL-GROUP" >&2
+        exit 64
+      fi
+      id=$1 memory=$2 cpus=$3 cgroup=$4
+
+      # When the room has no memory left, the kernel ends a build and not the room.
+      echo -1000 > /proc/self/oom_score_adj
+
+      # The control group of the room gives its children the memory controller.
+      if [[ " $(< "$cgroup/cgroup.subtree_control") " != *" memory "* ]]; then
+        echo +memory > "$cgroup/cgroup.subtree_control"
+      fi
+
+      directory=${cfg.rooms}/$id
+      listener=
+      leave() {
+        if [[ -n $listener ]]; then
+          kill "$listener" 2> /dev/null || true
+          wait "$listener" 2> /dev/null || true
+        fi
+        ${lib.getExe roomEnd} "$id" || true
+      }
+      trap leave EXIT
+      trap 'exit 0' TERM INT
+
+      # The builder of the host takes the room when it has a socket, so the
+      # size comes first, and the socket gets its name when the group can use it.
+      rm -rf "$directory"
+      install -d -m 2750 -g ${cfg.buildSocketGroup} "$directory"
+      echo "$cgroup" > "$directory/cgroup"
+      echo "$memory $cpus" > "$directory/size"
+      systemd-socket-activate --accept --inetd --listen="$directory/listening" ${lib.getExe roomBuild} "$cgroup" &
+      listener=$!
+      for _ in $(seq 100); do
+        if [[ -S $directory/listening ]]; then
+          break
+        fi
+        sleep 0.1
+      done
+      chmod 0660 "$directory/listening"
+      mv "$directory/listening" "$directory/socket"
+      wait "$listener"
     '';
   };
 in
@@ -71,42 +186,29 @@ in
     jobs = lib.mkOption (
       {
         type = lib.types.ints.positive;
-        description = "Builds that one client runs at the same time.";
+        description = "Builds that one client of the Nix daemon of the host runs at the same time.";
       }
       // lib.optionalAttrs (spec != null) { default = spec.jobs; }
     );
     cores = lib.mkOption (
       {
         type = lib.types.ints.positive;
-        description = "CPUs that one build uses. The default shares the logical CPUs between the jobs.";
+        description = "CPUs that one build of the Nix daemon of the host uses. The default shares the logical CPUs between the jobs.";
       }
       // lib.optionalAttrs (host != null && host ? hardware) {
         default = lib.max 1 (hardware.logicalCpus host.hardware / cfg.jobs);
       }
     );
-    maxCores = lib.mkOption {
-      type = lib.types.ints.positive;
-      default = lib.max cfg.cores (
-        if host != null && host ? hardware then
-          lib.min (hardware.logicalCpus host.hardware) (cfg.memoryMib / 1024)
-        else
-          cfg.cores
-      );
-      defaultText = lib.literalMD "one CPU for each GiB of `memoryMib`, at most the logical CPUs of the host and at least `cores`";
-      description = ''
-        CPUs that a build of the farm uses while no other build of the farm
-        runs on the host. A compiler process can take a GiB, so more CPUs
-        than GiB of memory make the kernel kill the build.
-      '';
-    };
     memoryMib = lib.mkOption (
       {
         type = lib.types.ints.positive;
         description = ''
-          Memory that all builds cannot exceed together. The kernel kills
-          a build over the limit; the daemon and the other builds continue.
-          The builds get no swap: a build that fills swap pushes the other
-          builds out of memory first, and the kernel then kills them too.
+          Memory that the Nix daemon of the host and its builds cannot exceed
+          together. The kernel kills a build over the limit; the daemon and
+          the other builds continue. The builds get no swap: a build that
+          fills swap pushes the other builds out of memory first, and the
+          kernel then kills them too. A build of the farm is not in this
+          limit: it runs in a room.
         '';
       }
       // lib.optionalAttrs (spec != null) { default = spec.memory_mib; }
@@ -121,54 +223,77 @@ in
         continue.
       '';
     };
-    buildUnits = lib.mkOption {
-      type = lib.types.listOf (
+    rooms = lib.mkOption {
+      type = lib.types.str;
+      readOnly = true;
+      default = "${directory}/rooms";
+      description = ''
+        Directory of the rooms of the host. A room is a share of the host
+        that a resource manager gave for builds. The resource manager
+        starts nix-build-room with the id of the room, the memory of its
+        builds in bytes, its CPUs, and the control group of the room: one
+        that limits the memory of the room, has no process of its own, and
+        has the program in a child. The room keeps a directory of its id
+        here with its socket, and each connection to the socket gets a Nix
+        daemon in a control group of its own below the one of the room. The
+        client sends the name of its build, the memory of the build in
+        bytes and a line end first. The kernel ends a build alone when it
+        takes more. When the build is over, the file of its name in
+        buildResults says how it ended, the most memory it held, how many
+        times its own limit left it no memory, and the CPU time it took.
+        nix-build-room-end with the id ends what a room left behind.
+      '';
+    };
+    roomMemoryMostMib = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      description = "Memory that the builds of one room of the host can have at most. Null: the host has no resource manager that gives rooms.";
+    };
+    roomCpusMost = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      description = "CPUs that one room of the host can have at most.";
+    };
+    roomManager = lib.mkOption {
+      type = lib.types.nullOr (
         lib.types.submodule {
           options = {
-            memoryMib = lib.mkOption { type = lib.types.ints.positive; };
-            socket = lib.mkOption { type = lib.types.str; };
+            open = lib.mkOption {
+              type = lib.types.path;
+              description = "Program that gets the memory of the builds of a room in MiB, the CPUs of the room and the names of nodes with commas between them. It asks for a room on one of the nodes and prints the id of the room.";
+            };
+            close = lib.mkOption {
+              type = lib.types.path;
+              description = "Program that gets the id of a room and gives the room back, also a room that no node has yet.";
+            };
+            list = lib.mkOption {
+              type = lib.types.path;
+              description = "Program that prints the ids of the rooms that a node has or that wait for a node, one on each line.";
+            };
+            forget = lib.mkOption {
+              type = lib.types.path;
+              description = "Program that gives back the rooms that wait for a node.";
+            };
           };
         }
       );
-      readOnly = true;
-      default = map (mib: {
-        memoryMib = mib;
-        socket = "${directory}/sockets/${toString mib}";
-      }) unitsMib;
+      default = null;
       description = ''
-        Sockets that give each connection a Nix daemon in a unit of its own,
-        with the memory that the unit allows, the smallest first: the kernel
-        counts one build apart from the others, and ends it alone when it
-        takes more. The client sends a name and a line end first. When the
-        build is over, the file of that name in buildResults says how the
-        unit ended, the most memory it held, how many times its own limit
-        left it no memory, and the CPU time it took.
-      '';
-    };
-    buildMemoryMib = lib.mkOption {
-      type = lib.types.ints.positive;
-      default = lib.last (
-        [ (lib.head unitsMib) ] ++ lib.filter (mib: mib * cfg.jobs <= cfg.memoryMib) unitsMib
-      );
-      defaultText = lib.literalMD "the largest unit of which `jobs` fit in `memoryMib`";
-      description = ''
-        Memory for a build of the farm with a name that the host did not
-        build before. A build that takes more starts again in the next
-        larger unit, and the host keeps what the builds of each name needed.
-        A build that takes more than the largest unit, half of memoryMib,
-        goes to another host.
+        How this host asks the resource manager of its cluster for rooms on
+        the hosts of the cluster and gives them back. Null: the host asks
+        for no rooms.
       '';
     };
     buildResults = lib.mkOption {
       type = lib.types.str;
       readOnly = true;
       default = "${directory}/results";
-      description = "Directory of the results of the builds on the sockets of buildUnits.";
+      description = "Directory of the results of the builds in the rooms.";
     };
     buildSocketGroup = lib.mkOption {
       type = lib.types.str;
       default = "root";
-      description = "Group that can use the sockets of buildUnits. Its members control the Nix store.";
+      description = "Group that can use the sockets of the rooms. Its members control the Nix store.";
     };
     evaluationMemoryMib = lib.mkOption {
       type = lib.types.nullOr lib.types.ints.positive;
@@ -183,7 +308,19 @@ in
   imports = [ ./builds-slice.nix ];
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = (cfg.roomMemoryMostMib == null) == (cfg.roomCpusMost == null);
+        message = "system.nixBuilds.roomMemoryMostMib and system.nixBuilds.roomCpusMost need each other.";
+      }
+    ];
+
     system.buildsSlice.enable = true;
+
+    environment.systemPackages = [
+      room
+      roomEnd
+    ];
 
     nix = {
       # A build with the idle policy gets no CPU on a busy host and CI then
@@ -204,58 +341,15 @@ in
         };
       };
 
-      services = {
-        nix-daemon.serviceConfig = {
-          Slice = "builds-nix.slice";
-          LimitNPROC = cfg.tasksPerBuild;
-          OOMPolicy = "continue";
-        };
-      }
-      // lib.listToAttrs (
-        map (
-          unit:
-          lib.nameValuePair "${unitName unit}@" {
-            description = "Nix build %i with ${toString unit.memoryMib} MiB";
-            unitConfig.CollectMode = "inactive-or-failed";
-            inherit (config.systemd.services.nix-daemon) path;
-            environment = removeAttrs config.systemd.services.nix-daemon.environment [ "PATH" ];
-            serviceConfig = {
-              Slice = "builds-nix.slice";
-              ExecStart = "${lib.getExe startBuild} %n";
-              ExecStopPost = "${lib.getExe reportBuild} %n";
-              StandardInput = "socket";
-              StandardOutput = "socket";
-              StandardError = "journal";
-              MemoryMax = "${toString unit.memoryMib}M";
-              MemorySwapMax = 0;
-              TasksMax = cfg.tasksPerBuild;
-              OOMPolicy = "kill";
-            };
-          }
-        ) cfg.buildUnits
-      );
-
-      sockets = lib.listToAttrs (
-        map (
-          unit:
-          lib.nameValuePair (unitName unit) {
-            description = "Nix daemon for one build with ${toString unit.memoryMib} MiB";
-            wantedBy = [ "sockets.target" ];
-            socketConfig = {
-              ListenStream = unit.socket;
-              Accept = true;
-              SocketGroup = cfg.buildSocketGroup;
-              SocketMode = "0660";
-              MaxConnections = 1024;
-            };
-          }
-        ) cfg.buildUnits
-      );
+      services.nix-daemon.serviceConfig = {
+        Slice = "builds-nix.slice";
+        LimitNPROC = cfg.tasksPerBuild;
+        OOMPolicy = "continue";
+      };
 
       tmpfiles.rules = [
         "d ${directory} 0755 root root -"
-        "d ${directory}/sockets 0755 root root -"
-        "d ${directory}/units 0700 root root -"
+        "d ${cfg.rooms} 0750 root ${cfg.buildSocketGroup} -"
         "d ${cfg.buildResults} 2750 root ${cfg.buildSocketGroup} -"
       ];
     };

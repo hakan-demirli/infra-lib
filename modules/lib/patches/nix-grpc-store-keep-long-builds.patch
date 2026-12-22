@@ -12,10 +12,10 @@ index d412013..599ac2c 100644
      }
  }
 diff --git a/src/daemon/main.cc b/src/daemon/main.cc
-index 650fc82..2632098 100644
+index d4fce73..06989dd 100644
 --- a/src/daemon/main.cc
 +++ b/src/daemon/main.cc
-@@ -1082,8 +1082,21 @@ public:
+@@ -1056,8 +1056,21 @@ public:
          nix::remote::Done::Outcome & outcome,
          std::vector<std::pair<std::string, uint64_t>> & outputs) -> grpc::Status
      {

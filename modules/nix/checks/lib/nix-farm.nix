@@ -9,54 +9,8 @@ let
     "worker3"
   ];
 
-  ca = pkgs.runCommand "nix-farm-test-ca" { nativeBuildInputs = [ pkgs.openssl ]; } ''
-    mkdir $out
-    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 \
-      -subj "/CN=nix-farm-test" \
-      -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
-      -keyout $out/ca.key -out $out/ca.crt
-  '';
-
-  # FOR THIS TEST ONLY
-  signKey = "nix-farm-test-1:EgJ/VrTmZ/T1UMNv3+ZW28EIrlLe+e5kYobZGVrWuTxiOiQ9bwgI1nZMOdGr/UqWtL5jQvy1rNVHvP2uD000lg==";
-  publicKey = "nix-farm-test-1:YjokPW8ICNZ2TDnRq/1KlrS+Y0L8tazVR7z9rg9NNJY=";
-  storageEnvironment = pkgs.writeText "nix-farm-test-storage-environment" ''
-    GARAGE_RPC_SECRET=37918eba2f0ab70792204f7ad0ba140dee252149256ceb937d429e07969255b9
-    GARAGE_ADMIN_TOKEN=nix-farm-test-admin-token
-  '';
-  apiToken = pkgs.writeText "nix-farm-test-api-token" "nix-farm-test-token-that-has-36-characters";
-
-  # A build writes the boot identifier of the machine that ran it.
-  job = pkgs.writeText "job.nix" ''
-    {
-      tag,
-      seconds ? "0",
-      count ? "1",
-      megabytes ? "0",
-    }:
-    let
-      wait = if seconds == "0" then "" else "read -t ''${seconds} wait < /dev/zero; ";
-      # Memory that the kernel cannot give back while the build runs.
-      hold =
-        if megabytes == "0" then
-          ""
-        else
-          "x=xxxxxxxxxxxxxxxx; while [ ''${"$"}{#x} -lt 1048576 ]; do x=$x$x; done; "
-          + "i=0; while [ $i -lt ''${megabytes} ]; do printf %s \"$x\" >> /dev/shm/held; i=$((i + 1)); done; ";
-      one =
-        index:
-        derivation {
-          name = "farm-''${tag}-''${toString index}";
-          system = builtins.currentSystem;
-          builder = "/bin/sh";
-          args = [
-            "-c"
-            "''${hold}''${wait}read id < /proc/sys/kernel/random/boot_id; echo $id > $out"
-          ];
-        };
-    in
-    builtins.genList one (builtins.fromJSON count)
-  '';
+  fixture = import ./lib/nix-farm-fixture.nix { inherit pkgs; };
+  inherit (fixture) signKey job;
 
   # The flake of the repository that the CI service builds.
   ciFlake = pkgs.writeText "flake.nix" ''
@@ -75,50 +29,21 @@ let
     }
   '';
 
-  common =
-    { config, ... }:
-    {
-      imports = [ ../../../services/nix-farm ];
-
-      services.cluster-nix-farm = {
+  common = {
+    imports = [
+      (fixture.member {
         schedulerHost = "control";
         builderHosts = workers;
-        storageHosts = workers;
-        openFirewall = true;
-        ca = {
-          certFile = "${ca}/ca.crt";
-          keyFile = "${ca}/ca.key";
-        };
-        storage = {
-          environmentFile = storageEnvironment;
-          sizeGiB = 1;
-        };
-        cache = {
-          apiTokenFile = apiToken;
-          inherit publicKey;
-        };
-        agents.hosts = workers;
-      };
+      })
+    ];
 
-      nix.settings = {
-        experimental-features = [
-          "nix-command"
-          "flakes"
-        ];
-        substituters = lib.mkForce [ config.services.cluster-nix-farm.cacheUrl ];
-      };
+    services.cluster-nix-farm.agents.hosts = workers;
 
-      virtualisation = {
-        memorySize = 1536;
-        cores = 2;
-        # Garage refuses to start with less than 1 GiB free, and a builder
-        # takes no builds with less than 1 GiB free in the store.
-        diskSize = 4096;
-        writableStoreUseTmpfs = false;
-      };
-      boot.kernel.sysctl."vm.panic_on_oom" = 0;
-      system.stateVersion = "26.05";
+    virtualisation = {
+      memorySize = 1536;
+      cores = 2;
     };
+  };
 
   worker =
     { config, ... }:
@@ -130,7 +55,6 @@ let
         jobs = 2;
         cores = 1;
         memoryMib = 1024;
-        buildMemoryMib = 256;
         evaluationMemoryMib = 768;
       };
 
@@ -378,22 +302,6 @@ pkgs.testers.runNixOSTest {
           ran_on = build("first")
           assert len(ran_on) == 1 and ran_on <= worker_ids, f"{ran_on} is not a builder of {worker_ids}"
 
-      with subtest("the build ran in a unit of its own, and its builder knows what it took"):
-          usage = "journalctl -u nix-grpc-daemon -o cat | grep -c 'event=build_usage.*result=success' || true"
-          assert sum(int(worker.succeed(usage)) for worker in [worker1, worker2, worker3]) >= 1
-
-      with subtest("a build that takes more memory than its unit starts again in a larger one, and its builder keeps what the name needs"):
-          ran_on = build("heavy", megabytes=300)
-          [builder] = [node for node in workers.values() if boot_id(node) in ran_on]
-          usage = "journalctl -u nix-grpc-daemon -o cat | grep 'event=build_usage.*farm-heavy-0'"
-          builder.succeed(f"{usage} | grep 'result=oom-kill memory_limit={256 * 1024**2} '")
-          builder.succeed(f"{usage} | grep 'result=success memory_limit={512 * 1024**2} '")
-          builder.wait_until_succeeds(
-              f"grep -E '\"${pkgs.stdenv.hostPlatform.system}:farm-heavy\":[{{][^}}]*\"need\":{512 * 1024**2},'"
-              " /var/cache/nix-grpc-daemon/build-memory.json",
-              timeout=90,
-          )
-
       with subtest("a build that ran for a minute runs to its end when its client leaves, and the next client joins it"):
           start_client("kept", 120)
           builder = assigned_worker("kept")
@@ -472,15 +380,6 @@ pkgs.testers.runNixOSTest {
           victim.wait_for_unit("nix-grpc-daemon.service")
           wait_for_builders(3)
           worker_ids = {boot_id(node) for node in workers.values()}
-
-      with subtest("a build continues when the host of its builder kills the unit of the build"):
-          start_build("evicted", 30)
-          victim = assigned_worker("evicted")
-          wait_until_building(victim)
-          victim.succeed("systemctl kill --kill-whom=all --signal=KILL 'nix-build-*@*.service'")
-          assert finish_build("evicted") <= worker_ids
-          control.succeed("grep -q 'asking the scheduler again' /tmp/evicted.err")
-          wait_for_builders(3)
 
       with subtest("a builder leaves the farm while its storage node cannot serve"):
           worker1.succeed("systemctl stop garage.service")

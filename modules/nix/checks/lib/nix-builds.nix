@@ -3,8 +3,7 @@ let
   inherit (pkgs.stdenv.hostPlatform) system;
   busybox = pkgs.pkgsStatic.busybox;
   memoryMib = 1024;
-  smallUnit = "/run/nix-builds/sockets/256";
-  largeUnit = "/run/nix-builds/sockets/${toString (memoryMib / 2)}";
+  rooms = "/run/nix-builds/rooms";
 
   build =
     name: script:
@@ -26,18 +25,28 @@ let
   # After the first call the builder starts no process: it has no task left for one.
   forks = build "forks" "fork() { fork | fork & }; fork; i=0; while [ $i -lt 3000000 ]; do i=$((i + 1)); done; ulimit -u > $out";
   after = build "after" "echo after > $out";
-  ownUnit = build "own-unit" "cat /proc/self/cgroup > $out";
+  ownGroup = build "own-group" "cat /proc/self/cgroup > $out";
   # Memory that the kernel cannot give back while the build runs.
   held = name: build name "head -c 300m /dev/zero > /dev/shm/held; sleep 10; echo held > $out";
   medium = held "medium";
 
-  # A client of the build socket: it names its build, then it talks to the Nix daemon.
+  # What a resource manager does for a room: the control group of the room has
+  # no process of its own, and the program of the room runs in a child of it.
+  startRoom = pkgs.writeShellScript "start-room" ''
+    room=/sys/fs/cgroup$(${pkgs.gnused}/bin/sed -n 's/^0:://p' /proc/self/cgroup)
+    ${pkgs.coreutils}/bin/mkdir "$room/program"
+    echo $$ > "$room/program/cgroup.procs"
+    exec /run/current-system/sw/bin/nix-build-room "$1" "$2" "$3" "$room"
+  '';
+
+  # A client of a room: it names its build and the memory of the build, then
+  # it talks to the Nix daemon.
   relay = pkgs.writeText "relay.py" ''
     import socket
     import sys
     import threading
 
-    name, path, unit_socket = sys.argv[1], sys.argv[2], sys.argv[3]
+    name, path, room_socket, memory = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 
     def pump(source, sink):
         while data := source.recv(65536):
@@ -49,11 +58,11 @@ let
     server.listen()
     while True:
         client, _ = server.accept()
-        unit = socket.socket(socket.AF_UNIX)
-        unit.connect(unit_socket)
-        unit.sendall((name + "\n").encode())
-        threading.Thread(target=pump, args=(client, unit), daemon=True).start()
-        threading.Thread(target=pump, args=(unit, client), daemon=True).start()
+        room = socket.socket(socket.AF_UNIX)
+        room.connect(room_socket)
+        room.sendall(f"{name} {memory}\n".encode())
+        threading.Thread(target=pump, args=(client, room), daemon=True).start()
+        threading.Thread(target=pump, args=(room, client), daemon=True).start()
   '';
 in
 pkgs.testers.runNixOSTest {
@@ -141,48 +150,67 @@ pkgs.testers.runNixOSTest {
         assert machine.succeed(f"cat {build('${forks}')}").strip() == "128"
         assert machine.succeed(f"cat {build('${after}')}").strip() == "after"
 
-    def start_on_socket(name, expression, socket):
-        machine.succeed(f"python3 ${relay} {name} /tmp/{name}.sock {socket} > /dev/null 2>&1 & echo $! > /tmp/{name}.pid")
+    mib = 1024**2
+
+    def open_room(room, memory, limit=None):
+        limits = "" if limit is None else f" -p MemoryMax={limit} -p MemorySwapMax=0"
+        machine.succeed(
+            f"systemd-run --unit=room-{room} --collect -p Delegate=yes{limits} ${startRoom} {room} {memory} 2"
+        )
+        machine.wait_until_succeeds(f"test -S ${rooms}/{room}/socket")
+
+    def start_in_room(name, expression, room, memory):
+        machine.succeed(
+            f"python3 ${relay} {name} /tmp/{name}.sock ${rooms}/{room}/socket {memory}"
+            f" > /dev/null 2>&1 & echo $! > /tmp/{name}.pid"
+        )
         machine.wait_until_succeeds(f"test -S /tmp/{name}.sock")
         machine.succeed(
             f"(if NIX_REMOTE=unix:///tmp/{name}.sock nix-build --no-out-link {expression} > /tmp/{name}.log 2>&1;"
             f" then echo 0; else echo 1; fi > /tmp/{name}.status) > /dev/null 2>&1 &"
         )
 
-    def finish_on_socket(name):
+    def finish_in_room(name):
         machine.wait_until_succeeds(f"test -s /tmp/{name}.status", timeout=120)
         machine.succeed(f"kill $(cat /tmp/{name}.pid)")
-        machine.wait_until_succeeds(f"test -e /run/nix-builds/results/{name}")
+        machine.wait_until_succeeds(f"test -e /run/nix-builds/results/{name}", timeout=60)
         return (
             int(machine.succeed(f"cat /tmp/{name}.status")),
             machine.succeed(f"cat /tmp/{name}.log"),
             json.loads(machine.succeed(f"cat /run/nix-builds/results/{name}")),
         )
 
-    def on_socket(name, expression, socket):
-        start_on_socket(name, expression, socket)
-        return finish_on_socket(name)
+    def in_room(name, expression, room, memory):
+        start_in_room(name, expression, room, memory)
+        return finish_in_room(name)
 
-    with subtest("a build on a build socket runs in a unit of its own, and the unit says what the build took"):
-        status, output, usage = on_socket("own-unit", "${ownUnit}", "${smallUnit}")
+    with subtest("a room has a socket, and its directory says how much its builds can have"):
+        open_room(1, 1024 * mib)
+        assert machine.succeed("cat ${rooms}/1/size").split() == [str(1024 * mib), "2"]
+        assert machine.succeed("stat -c '%a %U %G' ${rooms}/1/socket").split() == ["660", "root", "root"]
+
+    with subtest("a build in a room runs in a control group of its own, and the room says what the build took"):
+        status, output, usage = in_room("own-group", "${ownGroup}", 1, 256 * mib)
         assert status == 0, output
         membership = machine.succeed(f"cat {output.splitlines()[-1]}").strip()
-        assert membership.startswith("0::/builds.slice/builds-nix.slice/nix-build-256@"), membership
+        assert membership == "0::/system.slice/room-1.service/build-own-group", membership
         assert usage["result"] == "success" and usage["memory_peak"] > 0 and usage["cpu_usec"] > 0, usage
+        machine.wait_until_fails("test -e /sys/fs/cgroup/system.slice/room-1.service/build-own-group")
 
-    with subtest("a build over the memory limit of its unit ends with the unit, and the unit says why"):
+    with subtest("a build over its memory ends alone, and the room says why"):
         run = machine.succeed(invocation)
-        status, output, usage = on_socket("over-the-limit", "${medium}", "${smallUnit}")
+        status, output, usage = in_room("over-the-limit", "${medium}", 1, 256 * mib)
         assert status != 0 and usage["result"] == "oom-kill" and usage["memory_limit_hits"] > 0, (output, usage)
         assert machine.succeed(invocation) == run, "the nix daemon restarted"
-        assert machine.succeed("systemctl list-units --all --no-legend 'nix-build-*@*' | wc -l").strip() == "0"
+        machine.succeed("systemctl is-active room-1.service")
 
-    with subtest("the same build has room in the larger unit"):
-        status, output, usage = on_socket("in-the-limit", "${medium}", "${largeUnit}")
+    with subtest("the same build has room with more memory"):
+        status, output, usage = in_room("in-the-limit", "${medium}", 1, 512 * mib)
         assert status == 0 and usage["result"] == "success" and usage["memory_limit_hits"] == 0, (output, usage)
-        assert usage["memory_peak"] > 256 * 1024**2, usage
+        assert usage["memory_peak"] > 256 * mib, usage
 
-    with subtest("a build that the kernel ends for the memory of another build was not at its own limit"):
+    with subtest("a build that the kernel ends for the memory of its room was not at its own limit"):
+        open_room(2, 768 * mib, limit="768M")
         builds = {
             "first": "${held "first"}",
             "second": "${held "second"}",
@@ -190,9 +218,19 @@ pkgs.testers.runNixOSTest {
             "fourth": "${held "fourth"}",
         }
         for name, expression in builds.items():
-            start_on_socket(name, expression, "${largeUnit}")
-        ended = [finish_on_socket(name)[2] for name in builds]
+            start_in_room(name, expression, 2, 512 * mib)
+        ended = [finish_in_room(name)[2] for name in builds]
         evicted = [usage for usage in ended if usage["result"] == "oom-kill"]
         assert len(evicted) >= 1 and all(usage["memory_limit_hits"] == 0 for usage in ended), ended
+        machine.succeed("systemctl is-active room-2.service")
+
+    with subtest("a room that ends takes its builds and its directory with it"):
+        start_in_room("left", "${held "left"}", 1, 512 * mib)
+        machine.wait_until_succeeds("test -e /sys/fs/cgroup/system.slice/room-1.service/build-left/cgroup.procs")
+        machine.succeed("systemctl stop room-1.service room-2.service")
+        machine.wait_until_fails("test -e ${rooms}/1 || test -e ${rooms}/2")
+        machine.wait_until_fails("test -e /sys/fs/cgroup/system.slice/room-1.service")
+        machine.wait_until_succeeds("test -s /tmp/left.status")
+        assert machine.succeed("cat /tmp/left.status").strip() == "1"
   '';
 }

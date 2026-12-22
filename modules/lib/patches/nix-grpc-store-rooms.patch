@@ -1,0 +1,3274 @@
+diff --git a/meson.build b/meson.build
+index ba3056c..acf33c5 100644
+--- a/meson.build
++++ b/meson.build
+@@ -187,13 +187,13 @@ if build_server
+   dispatcher_lib = static_library('nix-grpc-dispatcher',
+     sources : ['src/daemon/dispatcher.cc', 'src/daemon/builder.cc', gen[0], gen[1]],
+     include_directories : [gen_inc, src_inc],
+-    dependencies : [protobuf_dep, nix_util_dep] + prometheus_dep + absl_dep,
++    dependencies : [protobuf_dep, nix_util_dep, json_dep] + prometheus_dep + absl_dep,
+   )
+   dispatcher_dep = declare_dependency(
+     link_with : dispatcher_lib,
+     sources : [gen[1]],  # users include nix_remote.pb.h, order them after protoc
+     include_directories : [gen_inc, src_inc, include_directories('src/daemon')],
+-    dependencies : [protobuf_dep, nix_util_dep] + prometheus_dep + absl_dep,
++    dependencies : [protobuf_dep, nix_util_dep, json_dep] + prometheus_dep + absl_dep,
+   )
+ 
+   daemon_sources = [
+@@ -293,6 +293,12 @@ if build_server
+     cpp_args : ['-UNDEBUG'],
+   ))
+ 
++  test('rooms', executable('rooms-test',
++    sources : ['tests/rooms-test.cc'],
++    dependencies : [dispatcher_dep],
++    cpp_args : ['-UNDEBUG'],
++  ))
++
+   test('sbpl', executable('sbpl-test',
+     sources : ['tests/sbpl-test.cc', 'src/daemon/sbpl.cc'],
+     include_directories : [src_inc, include_directories('src/daemon')],
+diff --git a/proto/nix_remote.proto b/proto/nix_remote.proto
+index 6cad119..94a229f 100644
+--- a/proto/nix_remote.proto
++++ b/proto/nix_remote.proto
+@@ -234,6 +234,18 @@ message PathSize {
+ message RunningBuild {
+   string drv_path = 1;
+   uint64 assign_id = 2;
++  // The room in which the build runs and the memory that it has there.
++  // 0: the build is in no room.
++  uint64 room = 3;
++  uint64 memory = 4;
++}
++
++// A share of a node that the resource manager of the farm gave for builds.
++// Its builds hold no more memory together than it has.
++message Room {
++  uint64 id = 1;
++  uint64 memory = 2; // bytes
++  uint32 cpus = 3;
+ }
+ 
+ message Hello {
+@@ -244,6 +256,13 @@ message Hello {
+   // Builds a client came for, so a restarted scheduler neither double-assigns
+   // them nor counts their slots as free.
+   repeated RunningBuild running = 5;
++  // From a builder that runs its builds in rooms: the name of its node for
++  // the resource manager, the most that one room on the node can have, and
++  // the rooms that it has now.
++  string node = 6;
++  uint64 room_memory_most = 7;
++  uint32 room_cpus_most = 8;
++  repeated Room rooms = 9;
+ }
+ 
+ message Done {
+@@ -264,12 +283,22 @@ message Done {
+     INPUT_UNAVAILABLE = 3;
+     UNREACHABLE = 4; // no client came for it
+     TRANSIENT_FAILURE = 5; // e.g. ENOSPC
++    OUT_OF_MEMORY = 6; // the build took more memory than it had in its room
+   }
+   string drv_path = 1;
+   uint64 assign_id = 2;
+   Outcome outcome = 3;
+   repeated PathSize outputs = 4;
+   Reason reason = 5; // with GIVEN_BACK
++  // What the build took, from a builder that runs its builds in rooms.
++  uint64 memory_peak = 6; // bytes
++  double cpu_seconds = 7;
++  double seconds = 8; // wall time
++}
++
++// The rooms that the builder has now.
++message Rooms {
++  repeated Room rooms = 1;
+ }
+ 
+ message Load {
+@@ -281,12 +310,20 @@ message WorkerMsg {
+     Hello hello = 1;
+     Done done = 2;
+     Load load = 3;
++    Rooms rooms = 4;
+   }
+ }
+ 
+ message Expect {
+   string drv_path = 1;
+   uint64 assign_id = 2;
++  // The room in which the build runs, the memory that it has there and its
++  // CPUs. 0: the builder has no rooms.
++  uint64 room = 3;
++  uint64 memory = 4;
++  uint32 cores = 5;
++  // The farm has no more memory for the build: a build that takes more fails.
++  bool last = 6;
+ }
+ 
+ message Revoke {
+diff --git a/src/daemon/backend.cc b/src/daemon/backend.cc
+index 301285b..6ec0669 100644
+--- a/src/daemon/backend.cc
++++ b/src/daemon/backend.cc
+@@ -2,12 +2,16 @@
+ 
+ #include "backend.hh"
+ 
++#include <algorithm>
++#include <atomic>
+ #include <chrono>
+ #include <cstdint>
+ #include <exception>
+ #include <filesystem>
++#include <format>
+ #include <map>
+ #include <memory>
++#include <optional>
+ #include <stop_token>
+ #include <string>
+ #include <thread>
+@@ -15,7 +19,9 @@
+ #include <vector>
+ 
+ #include <sys/socket.h>
++#include <unistd.h>
+ 
++#include <nlohmann/json.hpp>
+ 
+ #include <nix/store/build-result.hh>
+ #include <nix/store/derivations.hh>
+@@ -29,6 +35,7 @@
+ #include <nix/store/worker-protocol-impl.hh> // IWYU pragma: keep
+ #include <nix/util/error.hh>
+ #include <nix/util/file-descriptor.hh>
++#include <nix/util/file-system.hh>
+ #include <nix/util/serialise.hh>
+ #include <nix/util/unix-domain-socket.hh>
+ 
+@@ -41,14 +48,14 @@ namespace nixgrpc {
+ 
+ namespace {
+ // No build hook: it would bypass the scheduler.
+-void buildLocally(Backend::Conn & conn, Backends::Limits limits)
++void buildLocally(Backend::Conn & conn, Backends::Limits limits, unsigned cores)
+ {
+     constexpr uint64_t off = 0;
+     constexpr uint64_t yes = 1;
+     conn.to << nix::WorkerProto::Op::SetOptions << off /* keepFailed */ << off /* keepGoing */
+             << off /* tryFallback */ << off /* verbosity */ << yes /* maxBuildJobs */
+             << limits.maxSilentTime << yes << off /* verbosity */ << off << off
+-            << uint64_t{nixcompat::buildCores()} << yes /* useSubstitutes */;
++            << uint64_t{cores} << yes /* useSubstitutes */;
+     std::map<std::string, std::string> const overrides{
+         {"builders", ""}, {"timeout", std::to_string(limits.buildTimeout)}};
+     conn.to << overrides.size();
+@@ -74,20 +81,82 @@ void Backend::cancelWith(Cancelled cancelled)
+     });
+ }
+ 
++namespace {
++// Unique among the builds of this process and of the ones before it.
++auto newUnit() -> std::string
++{
++    static const auto started = std::chrono::system_clock::now().time_since_epoch() / std::chrono::seconds(1);
++    static std::atomic<uint64_t> count{0};
++    return std::format("{}-{}-{}", started, ::getpid(), count++);
++}
++
++// A room reads `greeting` and then starts nix-daemon on the connection.
++auto opened(const std::string & socketPath, const std::string & greeting, nix::Store & store) -> std::unique_ptr<Backend>;
++} // namespace
++
+ auto Backends::connect(nix::Store & store) const -> std::unique_ptr<Backend>
++{
++    return opened(socketPath, "", store);
++}
++
++auto Backends::usageOf(const std::string & unit) const -> std::optional<BuildUsage>
++{
++    // The room writes it after the nix-daemon of the build is gone, which is after our connection ended.
++    constexpr std::chrono::milliseconds step{10};
++    constexpr std::chrono::seconds patience{10};
++    auto const file = std::filesystem::path{buildResults} / unit;
++    auto const deadline = std::chrono::steady_clock::now() + patience;
++    while (!std::filesystem::exists(file)) {
++        if (std::chrono::steady_clock::now() > deadline) {
++            return std::nullopt;
++        }
++        std::this_thread::sleep_for(step);
++    }
++    auto const said = nlohmann::json::parse(nix::readFile(file), nullptr, /*allow_exceptions=*/false);
++    if (!said.is_object()) {
++        return std::nullopt;
++    }
++    constexpr double microseconds = 1e6;
++    return BuildUsage{
++        .result = said.value("result", ""),
++        .memoryPeak = said.value("memory_peak", uint64_t{0}),
++        .limitHits = said.value("memory_limit_hits", uint64_t{0}),
++        .cpuSeconds = static_cast<double>(said.value("cpu_usec", uint64_t{0})) / microseconds,
++    };
++}
++
++namespace {
++auto opened(const std::string & socketPath, const std::string & greeting, nix::Store & store) -> std::unique_ptr<Backend>
+ {
+     auto backend = std::make_unique<Backend>();
+     backend->sock = nix::connect(std::filesystem::path{socketPath});
++    if (!greeting.empty()) {
++        nix::writeFull(backend->sock.get(), greeting);
++    }
+     backend->conn.to = nix::FdSink(backend->sock.get());
+     backend->conn.from = nix::FdSource(backend->sock.get());
+     backend->conn.protoVersion = nixcompat::handshakeCompat(backend->conn, nixcompat::buildProtocolVersion());
+     backend->info = backend->conn.postHandshake(store);
+     return backend;
+ }
++} // namespace
+ 
+-auto Backends::forBuild(Cancelled cancelled, nix::Store & localStore) const -> std::unique_ptr<Backend>
++auto Backends::forBuild(
++    Cancelled cancelled, nix::Store & localStore, const std::optional<Place> & place, const std::string & unit) const
++    -> std::unique_ptr<Backend>
+ {
+-    auto backend = connect(localStore);
++    std::unique_ptr<Backend> backend;
++    if (place) {
++        auto const socket = std::filesystem::path{buildRooms} / std::to_string(place->room) / "socket";
++        try {
++            // The room reads the name of the build and its memory up to the line end.
++            backend = opened(socket.string(), std::format("{} {}\n", unit, place->memory), localStore);
++        } catch (nix::Error & err) {
++            throw RoomGone("room %d takes no build: %s", place->room, err.what());
++        }
++    } else {
++        backend = connect(localStore);
++    }
+     backend->cancelWith(std::move(cancelled));
+     if (nixcompat::protocolWire(backend->conn.protoVersion) != nixcompat::kBuildProtocolWire) {
+         throw nix::Error("backend daemon is too old");
+@@ -123,13 +192,36 @@ auto Backends::storedBuild(
+     const nix::StorePath & drvPath,
+     nix::BuildMode mode,
+     Limits limits,
+-    const BuildEventSink & sendLogLine) const -> nix::BuildResult
++    const std::optional<Place> & place,
++    const BuildEventSink & sendLogLine,
++    std::optional<BuildUsage> & usage) const -> nix::BuildResult
+ {
+-    auto backend = forBuild(std::move(cancelled), localStore);
+-    buildLocally(backend->conn, limits);
+-    std::vector<nix::DerivedPath> const targets{nix::DerivedPath::Built{
+-        .drvPath = nix::makeConstantStorePathRef(drvPath), .outputs = nix::OutputsSpec::All{}}};
+-    auto results = buildPathsVia(*backend, localStore, targets, mode, sendLogLine);
++    auto const unit = place ? newUnit() : std::string();
++    std::vector<nix::KeyedBuildResult> results;
++    try {
++        auto backend = forBuild(std::move(cancelled), localStore, place, unit);
++        buildLocally(backend->conn, limits, place ? std::max(1U, place->cores) : nixcompat::buildCores());
++        std::vector<nix::DerivedPath> const targets{nix::DerivedPath::Built{
++            .drvPath = nix::makeConstantStorePathRef(drvPath), .outputs = nix::OutputsSpec::All{}}};
++        results = buildPathsVia(*backend, localStore, targets, mode, sendLogLine);
++    } catch (RoomGone &) {
++        throw;
++    } catch (nix::Error &) {
++        // The kernel ends a build over its memory, and its nix-daemon with it.
++        if (place && (usage = usageOf(unit))) {
++            if (usage->overItsLimit()) {
++                return nixcompat::failed(nixcompat::FailureStatus::MiscFailure, "the build took more memory than it had");
++            }
++            if (usage->evicted()) {
++                return nixcompat::failed(
++                    nixcompat::FailureStatus::TransientFailure, "the room of the build had no memory left");
++            }
++        }
++        throw;
++    }
++    if (place) {
++        usage = usageOf(unit);
++    }
+     if (results.size() != 1) {
+         throw nix::Error("nix-daemon returned %d results for one derivation", results.size());
+     }
+diff --git a/src/daemon/backend.hh b/src/daemon/backend.hh
+index 4c0e013..a77245f 100644
+--- a/src/daemon/backend.hh
++++ b/src/daemon/backend.hh
+@@ -3,7 +3,10 @@
+ // stderr stream relayed to the gRPC client.
+ 
+ #include <csignal>
++#include <cstdint>
++#include <functional>
+ #include <memory>
++#include <optional>
+ #include <string>
+ #include <thread>
+ #include <utility>
+@@ -16,6 +19,7 @@
+ #include <nix/store/path.hh>
+ #include <nix/store/store-api.hh>
+ #include <nix/store/worker-protocol-connection.hh>
++#include <nix/util/error.hh>
+ #include <nix/util/file-descriptor.hh>
+ 
+ #include "build-log.hh"
+@@ -50,13 +54,59 @@ struct Backend
+     void cancelWith(Cancelled cancelled);
+ };
+ 
++// What the room of a build says about the build when it is over.
++struct BuildUsage
++{
++    // success, oom-kill or failure.
++    std::string result;
++    uint64_t memoryPeak = 0; // bytes
++    // Times that the build was at its own memory limit with nothing left to free.
++    uint64_t limitHits = 0;
++    double cpuSeconds = 0;
++
++    // The kernel ended the build for the memory that the build took.
++    [[nodiscard]] auto overItsLimit() const -> bool
++    {
++        return result == "oom-kill" && limitHits != 0;
++    }
++
++    // The kernel ended the build because its room had no memory left.
++    [[nodiscard]] auto evicted() const -> bool
++    {
++        return result == "oom-kill" && limitHits == 0;
++    }
++};
++
++// The room of a build takes no build. The scheduler places the build again.
++struct RoomGone : nix::Error
++{
++    using nix::Error::Error;
++};
++
+ struct Backends
+ {
+     std::string socketPath;
++    // See Options: the rooms of the node, and what the builds took in them.
++    std::string buildRooms;
++    std::string buildResults;
++
++    // Where a build runs with rooms: the room, the memory that the build has
++    // there, and its CPUs.
++    struct Place
++    {
++        uint64_t room = 0;
++        uint64_t memory = 0;
++        unsigned cores = 0;
++    };
+ 
+     [[nodiscard]] auto connect(nix::Store & store) const -> std::unique_ptr<Backend>;
+-    // Build-capable connection: cancellable, protocol checked.
+-    [[nodiscard]] auto forBuild(Cancelled cancelled, nix::Store & localStore) const -> std::unique_ptr<Backend>;
++    // Build-capable connection: cancellable, protocol checked. With `place`,
++    // to a nix-daemon that the room starts for the build under the name `unit`.
++    [[nodiscard]] auto forBuild(
++        Cancelled cancelled, nix::Store & localStore, const std::optional<Place> & place, const std::string & unit) const
++        -> std::unique_ptr<Backend>;
++    // Empty when the room left nothing in time.
++    [[nodiscard]] auto usageOf(const std::string & unit) const -> std::optional<BuildUsage>;
+ 
+     // By path, not inline: nix-daemon recomputes output paths from the stored
+     // closure, so a forged drv cannot claim foreign paths. No build hook.
+@@ -66,13 +116,17 @@ struct Backends
+         uint64_t maxSilentTime = 0;
+     };
+ 
++    // With `place`, in that room: `usage` then says what the build took, and
++    // if the kernel ended it for its memory.
+     [[nodiscard]] auto storedBuild(
+         Cancelled cancelled,
+         nix::Store & localStore,
+         const nix::StorePath & drvPath,
+         nix::BuildMode mode,
+         Limits limits,
+-        const BuildEventSink & sendLogLine) const -> nix::BuildResult;
++        const std::optional<Place> & place,
++        const BuildEventSink & sendLogLine,
++        std::optional<BuildUsage> & usage) const -> nix::BuildResult;
+ };
+ 
+ template<typename Chunk>
+diff --git a/src/daemon/build-history.hh b/src/daemon/build-history.hh
+new file mode 100644
+index 0000000..3328edf
+--- /dev/null
++++ b/src/daemon/build-history.hh
+@@ -0,0 +1,316 @@
++#pragma once
++// What the builds of each name needed, for the scheduler: the memory and the
++// CPUs that the next build of the name gets in its room. A build starts with
++// what was enough for builds of its name before. When the kernel ends it for
++// its memory, the next one gets the next step, and at the most memory that a
++// room can have, half the CPUs: the memory of a build follows its parallel
++// jobs. No locks: the dispatcher keeps it under its mutex.
++
++#include <algorithm>
++#include <bit>
++#include <cctype>
++#include <chrono>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <filesystem>
++#include <fstream>
++#include <functional>
++#include <iterator>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <unordered_map>
++#include <utility>
++
++#include <nlohmann/json.hpp>
++
++namespace nixgrpc {
++
++// The name under which builds share their history: the system, and the name of
++// the derivation without its version. An emulated system takes more than the
++// system of the node.
++[[nodiscard]] inline auto buildName(std::string_view system, std::string_view drvPath) -> std::string
++{
++    constexpr size_t hashLen = 32;
++    constexpr std::string_view extension = ".drv";
++    if (auto const slash = drvPath.rfind('/'); slash != std::string_view::npos) {
++        drvPath.remove_prefix(slash + 1);
++    }
++    if (drvPath.size() > hashLen + 1 && drvPath.at(hashLen) == '-') {
++        drvPath.remove_prefix(hashLen + 1);
++    }
++    if (drvPath.ends_with(extension)) {
++        drvPath.remove_suffix(extension.size());
++    }
++    // As nix::DrvName: the version starts after the first dash that no letter follows.
++    for (size_t idx = 0; idx + 1 < drvPath.size(); idx++) {
++        if (drvPath.at(idx) == '-' && std::isalpha(static_cast<unsigned char>(drvPath.at(idx + 1))) == 0) {
++            drvPath = drvPath.substr(0, idx);
++            break;
++        }
++    }
++    return std::string(system) + ":" + std::string(drvPath);
++}
++
++class BuildHistory
++{
++public:
++    using Now = std::function<std::chrono::system_clock::time_point()>;
++
++    struct Config
++    {
++        static constexpr uint64_t defaultUnknownMemory = uint64_t{2} << 30U;
++        static constexpr unsigned defaultUnknownCpus = 8;
++        // For a build of a name that the farm did not build before.
++        uint64_t unknownMemory = defaultUnknownMemory;
++        unsigned unknownCpus = defaultUnknownCpus;
++        // Keeps the history over a restart. Empty: only as long as the process.
++        std::filesystem::path file;
++    };
++
++    // What the next build of a name gets.
++    struct Wants
++    {
++        uint64_t memory = 0; // bytes
++        unsigned cpus = 0;
++    };
++
++    // One run of a build.
++    struct Ran
++    {
++        uint64_t memory = 0; // that it had
++        unsigned cpus = 0;   // that it had
++        uint64_t peak = 0;   // the most memory that it held
++        double cpuSeconds = 0;
++        double seconds = 0; // wall time
++    };
++
++    // The smallest memory that a build gets.
++    static constexpr uint64_t smallest = uint64_t{256} << 20U;
++
++    // The steps of the memory of a build are the powers of two from
++    // `smallest`, and `most`: what the largest room can have, 0 for no limit.
++    [[nodiscard]] static auto fitting(uint64_t memory, uint64_t most) -> uint64_t
++    {
++        auto const step = std::bit_ceil(std::max(memory, smallest));
++        return most != 0 && step > most ? most : step;
++    }
++
++    // The step after `memory`. Nothing: `memory` is the most.
++    [[nodiscard]] static auto above(uint64_t memory, uint64_t most) -> std::optional<uint64_t>
++    {
++        if (most != 0 && memory >= most) {
++            return std::nullopt;
++        }
++        return fitting(memory + 1, most);
++    }
++
++    // The farm has no more for a build that takes more than this.
++    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): what the build has, then what a room can have.
++    [[nodiscard]] static auto last(uint64_t memory, unsigned cpus, uint64_t most) -> bool
++    {
++        return !above(memory, most) && cpus <= 1;
++    }
++
++private:
++    struct Seen
++    {
++        uint64_t need = 0; // bytes, 0: not known
++        // Builds in a row for which less was enough, and the most of those.
++        unsigned smallerRuns = 0;
++        uint64_t smallerNeed = 0;
++        unsigned cpus = 0; // 0: not known
++        // With more CPUs a build took more than `cpusMostAt` bytes, which was
++        // the most that a room could have. 0: no such limit.
++        unsigned cpusMost = 0;
++        uint64_t cpusMostAt = 0;
++        double seconds = 0; // wall time of the last build that ended well
++        int64_t when = 0;   // seconds since the epoch
++    };
++
++    // One build with a small need does not make the next one start with little.
++    static constexpr unsigned patience = 5;
++    static constexpr std::chrono::hours kept{24 * 90};
++    // A build with less CPU time than this needs one CPU.
++    static constexpr double work = 10;
++    // A build that used this share of its CPUs can use more.
++    static constexpr double busy = 0.9;
++
++    Config config;
++    Now now;
++    std::unordered_map<std::string, Seen> names;
++    bool changed = false;
++    int64_t saved = 0;
++
++    [[nodiscard]] auto epoch() const -> int64_t
++    {
++        return std::chrono::duration_cast<std::chrono::seconds>(now().time_since_epoch()).count();
++    }
++
++    void read()
++    {
++        if (config.file.empty()) {
++            return;
++        }
++        std::ifstream file(config.file);
++        if (!file) {
++            return;
++        }
++        std::string const text{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
++        auto const said = nlohmann::json::parse(text, nullptr, /*allow_exceptions=*/false);
++        if (!said.is_object()) {
++            return;
++        }
++        for (const auto & [name, seen] : said.items()) {
++            if (!seen.is_object()) {
++                continue;
++            }
++            names[name] = {
++                .need = seen.value("need", uint64_t{0}),
++                .cpus = seen.value("cpus", 0U),
++                .cpusMost = seen.value("cpus_most", 0U),
++                .cpusMostAt = seen.value("cpus_most_at", uint64_t{0}),
++                .seconds = seen.value("seconds", 0.0),
++                .when = seen.value("when", int64_t{0})};
++        }
++    }
++
++    void learnCpus(Seen & seen, const Ran & ran) const
++    {
++        if (ran.cpus == 0 || ran.seconds <= 0) {
++            return;
++        }
++        if (ran.cpuSeconds < work) {
++            seen.cpus = 1;
++            return;
++        }
++        auto const parallel = ran.cpuSeconds / ran.seconds;
++        seen.cpus = parallel >= busy * ran.cpus ? ran.cpus * 2
++                                               : static_cast<unsigned>(std::max(1.0, std::ceil(parallel / busy)));
++    }
++
++public:
++    explicit BuildHistory(Config config, Now now = std::chrono::system_clock::now)
++        : config(std::move(config))
++        , now(std::move(now))
++    {
++        read();
++    }
++
++    // `most` and `cpusMost` are what one room can have for the build, 0 for no limit.
++    [[nodiscard]] auto wants(const std::string & name, uint64_t most, unsigned cpusMost) const -> Wants
++    {
++        auto const found = names.find(name);
++        auto const * const seen = found == names.end() ? nullptr : &found->second;
++        auto memory = seen == nullptr || seen->need == 0 ? fitting(config.unknownMemory, 0) : seen->need;
++        if (most != 0) {
++            memory = std::min(memory, most);
++        }
++        auto cpus = seen == nullptr || seen->cpus == 0 ? config.unknownCpus : seen->cpus;
++        // A room with more memory holds the build with more CPUs.
++        if (seen != nullptr && seen->cpusMost != 0 && (most == 0 || most <= seen->cpusMostAt)) {
++            cpus = std::min(cpus, seen->cpusMost);
++        }
++        if (cpusMost != 0) {
++            cpus = std::min(cpus, cpusMost);
++        }
++        return {.memory = memory, .cpus = std::max(1U, cpus)};
++    }
++
++    // A build of `name` ended well.
++    void took(const std::string & name, const Ran & ran, uint64_t most)
++    {
++        auto & seen = names[name];
++        seen.when = epoch();
++        seen.seconds = ran.seconds;
++        changed = true;
++        // A build holds its page cache too, so it can fill all that it gets:
++        // the need of a name goes up only when the kernel ended a build.
++        auto const enough = fitting(ran.peak, most);
++        if (seen.need == 0 || enough >= seen.need) {
++            seen.need = seen.need == 0 ? enough : seen.need;
++            seen.smallerRuns = 0;
++            seen.smallerNeed = 0;
++        } else {
++            seen.smallerNeed = std::max(seen.smallerNeed, enough);
++            if (++seen.smallerRuns >= patience) {
++                seen.need = seen.smallerNeed;
++                seen.smallerRuns = 0;
++                seen.smallerNeed = 0;
++            }
++        }
++        learnCpus(seen, ran);
++    }
++
++    // The kernel ended a build of `name` that had `memory` and `cpus`.
++    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): what the build had, then what a room can have.
++    void exceeded(const std::string & name, uint64_t memory, unsigned cpus, uint64_t most)
++    {
++        auto & seen = names[name];
++        seen.when = epoch();
++        seen.smallerRuns = 0;
++        seen.smallerNeed = 0;
++        changed = true;
++        if (auto const more = above(memory, most)) {
++            seen.need = std::max(seen.need, *more);
++            return;
++        }
++        seen.need = std::max(seen.need, memory);
++        if (cpus > 1) {
++            seen.cpusMost = cpus / 2;
++            seen.cpusMostAt = memory;
++        }
++    }
++
++    [[nodiscard]] auto size() const -> size_t
++    {
++        return names.size();
++    }
++
++    // The text of the file when there is news and the last time is `rest`
++    // ago, without the names that no build had for a long time.
++    [[nodiscard]] auto dump(std::chrono::seconds rest = {}) -> std::optional<std::string>
++    {
++        auto const when = epoch();
++        if (config.file.empty() || !changed || when - saved < rest.count()) {
++            return std::nullopt;
++        }
++        changed = false;
++        saved = when;
++        auto const oldest = when - std::chrono::duration_cast<std::chrono::seconds>(kept).count();
++        std::erase_if(names, [&](const auto & item) -> bool { return item.second.when < oldest; });
++        nlohmann::json said = nlohmann::json::object();
++        for (const auto & [name, seen] : names) {
++            said.emplace(
++                name,
++                nlohmann::json{
++                    {"need", seen.need},
++                    {"cpus", seen.cpus},
++                    {"cpus_most", seen.cpusMost},
++                    {"cpus_most_at", seen.cpusMostAt},
++                    {"seconds", seen.seconds},
++                    {"when", seen.when}});
++        }
++        return said.dump();
++    }
++
++    [[nodiscard]] auto file() const -> const std::filesystem::path &
++    {
++        return config.file;
++    }
++
++    // A reader sees the old text or the new one.
++    static void write(const std::filesystem::path & file, const std::string & text)
++    {
++        auto const next = std::filesystem::path(file).concat(".new");
++        {
++            std::ofstream out(next, std::ios::trunc);
++            out << text;
++        }
++        std::error_code failed;
++        std::filesystem::rename(next, file, failed);
++    }
++};
++
++} // namespace nixgrpc
+diff --git a/src/daemon/builder.cc b/src/daemon/builder.cc
+index a5fc26e..a0b8676 100644
+--- a/src/daemon/builder.cc
++++ b/src/daemon/builder.cc
+@@ -5,6 +5,8 @@
+ #include <condition_variable>
+ #include <cstddef>
+ #include <cstdint>
++#include <filesystem>
++#include <fstream>
+ #include <functional>
+ #include <memory>
+ #include <mutex>
+@@ -16,6 +18,7 @@
+ #include "logfmt.hh"
+ #include "metrics.hh"
+ #include "nix_remote.pb.h"
++#include "parse-int.hh"
+ 
+ namespace nixgrpc {
+ 
+@@ -51,6 +54,10 @@ void Builder::onExpect(const nix::remote::Expect & exp)
+         return; // re-announced across a scheduler restart, keep the live one
+     }
+     ent.assignId = exp.assign_id();
++    ent.room = exp.room();
++    ent.memory = exp.memory();
++    ent.cores = exp.cores();
++    ent.last = exp.last();
+     ent.since = config.now();
+     metrics.event("expect");
+ }
+@@ -117,7 +124,14 @@ auto Builder::admit(const std::string & drvPath) -> std::optional<Admission>
+         return std::nullopt;
+     }
+     auto & ent = found->second;
+-    Admission adm{.shared = ent.shared, .assignId = ent.assignId, .attach = ent.running};
++    Admission adm{
++        .shared = ent.shared,
++        .assignId = ent.assignId,
++        .attach = ent.running,
++        .room = ent.room,
++        .memory = ent.memory,
++        .cores = ent.cores,
++        .last = ent.last};
+     ent.claimed = true;
+     ent.running = true;
+     return adm;
+@@ -128,7 +142,8 @@ void Builder::finished(
+     nix::remote::Done::Outcome outcome,
+     const std::vector<std::pair<std::string, uint64_t>> & outputs,
+     std::string resultWire,
+-    nix::remote::Done::Reason reason)
++    nix::remote::Done::Reason reason,
++    Took took)
+ {
+     uint64_t assignId = 0;
+     std::shared_ptr<Expected::Shared> shared;
+@@ -147,7 +162,7 @@ void Builder::finished(
+         shared->resultWire = std::move(resultWire);
+         shared->cv.notify_all();
+     }
+-    sendDone(drvPath, assignId, outcome, outputs, reason);
++    sendDone(drvPath, assignId, outcome, outputs, reason, took);
+ }
+ 
+ void Builder::sendDone(
+@@ -155,7 +170,8 @@ void Builder::sendDone(
+     uint64_t assignId,
+     nix::remote::Done::Outcome outcome,
+     const std::vector<std::pair<std::string, uint64_t>> & outputs,
+-    nix::remote::Done::Reason reason)
++    nix::remote::Done::Reason reason,
++    Took took)
+ {
+     WorkerMsg msg;
+     auto * done = msg.mutable_done();
+@@ -163,6 +179,9 @@ void Builder::sendDone(
+     done->set_assign_id(assignId);
+     done->set_outcome(outcome);
+     done->set_reason(reason);
++    done->set_memory_peak(took.memoryPeak);
++    done->set_cpu_seconds(took.cpuSeconds);
++    done->set_seconds(took.seconds);
+     for (const auto & [path, size] : outputs) {
+         auto * out = done->add_outputs();
+         out->set_path(path);
+@@ -186,7 +205,18 @@ auto Builder::hello() -> WorkerMsg
+         hel->add_features(feat);
+     }
+     hel->set_max_jobs(config.maxJobs);
++    hel->set_node(config.node);
++    hel->set_room_memory_most(config.roomMemoryMost);
++    hel->set_room_cpus_most(config.roomCpusMost);
++    auto rooms = scanRooms();
++    for (const auto & room : rooms) {
++        auto * said = hel->add_rooms();
++        said->set_id(room.id);
++        said->set_memory(room.memory);
++        said->set_cpus(room.cpus);
++    }
+     auto lck = state.lock();
++    lck->rooms = std::move(rooms);
+     lck->newestExpect = 0; // a new session, maybe of a new scheduler, counts anew
+     // A slot nobody claimed is dropped, not reported: the scheduler would
+     // take it for a build and revoke the one its client started elsewhere.
+@@ -195,6 +225,8 @@ auto Builder::hello() -> WorkerMsg
+         auto * run = hel->add_running();
+         run->set_drv_path(drv);
+         run->set_assign_id(ent.assignId);
++        run->set_room(ent.room);
++        run->set_memory(ent.memory);
+     }
+     return msg;
+ }
+@@ -278,8 +310,64 @@ auto Builder::send(const WorkerMsg & msg) const -> bool
+     return cur && cur(msg);
+ }
+ 
++auto Builder::scanRooms() const -> std::vector<RoomSize>
++{
++    std::vector<RoomSize> found;
++    if (config.rooms.empty()) {
++        return found;
++    }
++    std::error_code failed;
++    for (std::filesystem::directory_iterator entry(config.rooms, failed), end; !failed && entry != end;
++         entry.increment(failed)) {
++        auto const id = parseInt<uint64_t>(entry->path().filename().string());
++        // The room writes its size first and listens then.
++        std::error_code absent;
++        if (!id || !std::filesystem::exists(entry->path() / "socket", absent)) {
++            continue;
++        }
++        std::ifstream size(entry->path() / "size");
++        RoomSize room{.id = *id};
++        if (size >> room.memory >> room.cpus) {
++            found.push_back(room);
++        }
++    }
++    std::ranges::sort(found, {}, &RoomSize::id);
++    return found;
++}
++
++void Builder::reportRooms()
++{
++    if (config.rooms.empty()) {
++        return;
++    }
++    auto now = scanRooms();
++    // After the Hello of the session, which says the rooms too.
++    std::scoped_lock const lock(unavailableMutex);
++    if (!greeted_) {
++        return;
++    }
++    WorkerMsg msg;
++    {
++        auto lck = state.lock();
++        if (lck->rooms == now) {
++            return;
++        }
++        for (const auto & room : now) {
++            auto * said = msg.mutable_rooms()->add_rooms();
++            said->set_id(room.id);
++            said->set_memory(room.memory);
++            said->set_cpus(room.cpus);
++        }
++        // The scheduler takes a message without rooms as no rooms.
++        msg.mutable_rooms();
++        lck->rooms = std::move(now);
++    }
++    send(msg);
++}
++
+ void Builder::tick()
+ {
++    reportRooms();
+     const auto now = config.now();
+     // While draining, also what an Expect racing setUnavailable() left behind.
+     bool const draining = this->draining();
+diff --git a/src/daemon/builder.hh b/src/daemon/builder.hh
+index 115bced..c4dc98d 100644
+--- a/src/daemon/builder.hh
++++ b/src/daemon/builder.hh
+@@ -38,6 +38,13 @@ struct Expected
+     // a give-back or a Revoke: the scheduler revokes it if its client leaves.
+     bool claimed = false;
+     bool running = false;
++    // From a scheduler with rooms: the room in which the build runs, the
++    // memory that it has there, its CPUs, and that the farm has no more
++    // memory for it. Room 0: the build runs without a room.
++    uint64_t room = 0;
++    uint64_t memory = 0;
++    uint32_t cores = 0;
++    bool last = false;
+ 
+     // Second BuildDerivation for the same drv attaches here.
+     struct Shared
+@@ -65,6 +72,14 @@ struct Expected
+     std::shared_ptr<Shared> shared = std::make_shared<Shared>();
+ };
+ 
++// What a build took in its room.
++struct BuildTook
++{
++    uint64_t memoryPeak = 0;
++    double cpuSeconds = 0;
++    double seconds = 0;
++};
++
+ // Builder side: Expect table + outgoing session.
+ class Builder
+ {
+@@ -80,8 +95,27 @@ public:
+         std::vector<std::string> features;
+         uint32_t maxJobs = 0;
+         std::function<Clock::time_point()> now = Clock::now;
++        // A builder that runs its builds in rooms: the name of its node for
++        // the resource manager of the farm, the directory in which each room
++        // of the node has a directory of its id, and the most that one room
++        // on the node can have. An empty directory name: no rooms.
++        std::string node;
++        std::string rooms;
++        uint64_t roomMemoryMost = 0;
++        uint32_t roomCpusMost = 0;
+     };
+ 
++    // A room of the node as its directory says it.
++    struct RoomSize
++    {
++        uint64_t id = 0;
++        uint64_t memory = 0;
++        uint32_t cpus = 0;
++        auto operator==(const RoomSize &) const -> bool = default;
++    };
++
++    using Took = BuildTook;
++
+     Builder(Config config, Metrics & metrics);
+ 
+     // From the scheduler.
+@@ -95,6 +129,11 @@ public:
+         std::shared_ptr<Expected::Shared> shared;
+         uint64_t assignId = 0;
+         bool attach = false;
++        // As in Expected.
++        uint64_t room = 0;
++        uint64_t memory = 0;
++        uint32_t cores = 0;
++        bool last = false;
+     };
+ 
+     // Any BuildDerivation for the drv, also one answered NOT_FOUND.
+@@ -108,7 +147,8 @@ public:
+         nix::remote::Done::Outcome outcome,
+         const std::vector<std::pair<std::string, uint64_t>> & outputs,
+         std::string resultWire,
+-        nix::remote::Done::Reason reason = nix::remote::Done::REASON_UNSPECIFIED);
++        nix::remote::Done::Reason reason = nix::remote::Done::REASON_UNSPECIFIED,
++        Took took = {});
+     [[nodiscard]] auto holding() const -> size_t;
+ 
+     // Sent on every (re)connect. Reports the builds a client came for and
+@@ -144,7 +184,8 @@ public:
+         return unavailable_ != 0;
+     }
+ 
+-    // Give back unclaimed Expects nobody came for. Called from the serve loop.
++    // Give back unclaimed Expects nobody came for, and tell the scheduler
++    // when the rooms of the node changed. Called from the serve loop.
+     void tick();
+ 
+     // Swapped by the session thread on every (re)connect.
+@@ -159,6 +200,7 @@ private:
+     {
+         std::unordered_map<std::string, Expected> expected;
+         uint64_t newestExpect = 0; // highest assign_id read in this session
++        std::vector<RoomSize> rooms; // as the scheduler heard them last
+     };
+ 
+     mutable nix::Sync<State> state;
+@@ -180,7 +222,11 @@ private:
+         uint64_t assignId,
+         nix::remote::Done::Outcome outcome,
+         const std::vector<std::pair<std::string, uint64_t>> & outputs,
+-        nix::remote::Done::Reason reason = nix::remote::Done::REASON_UNSPECIFIED);
++        nix::remote::Done::Reason reason = nix::remote::Done::REASON_UNSPECIFIED,
++        Took took = {});
++    // The rooms of the node now, by id.
++    [[nodiscard]] auto scanRooms() const -> std::vector<RoomSize>;
++    void reportRooms();
+     void giveBack(const std::vector<std::pair<std::string, uint64_t>> & drvs, nix::remote::Done::Reason reason);
+     auto takeUnclaimed(const std::function<bool(const Expected &)> & pred) -> std::vector<std::pair<std::string, uint64_t>>;
+ };
+diff --git a/src/daemon/coordinator.cc b/src/daemon/coordinator.cc
+index 9b7ff05..c87d7ef 100644
+--- a/src/daemon/coordinator.cc
++++ b/src/daemon/coordinator.cc
+@@ -6,9 +6,11 @@
+ #include <chrono>
+ #include <condition_variable>
+ #include <cstdint>
++#include <filesystem>
+ #include <initializer_list>
+ #include <memory>
+ #include <mutex>
++#include <optional>
+ #include <stop_token>
+ #include <string>
+ #include <string_view>
+@@ -17,6 +19,7 @@
+ #include <utility>
+ #include <vector>
+ 
++#include <sys/socket.h>
+ #include <sys/statvfs.h>
+ 
+ #include <grpc/impl/channel_arg_names.h>
+@@ -34,7 +37,10 @@
+ #include <grpcpp/support/sync_stream.h>
+ 
+ #include <nix/store/globals.hh>
++#include <nix/util/file-descriptor.hh>
+ #include <nix/util/file-system.hh>
++#include <nix/util/strings.hh>
++#include <nix/util/unix-domain-socket.hh>
+ 
+ #include "acl.hh"
+ #include "auth.hh"
+@@ -49,6 +55,7 @@
+ #include "nix_remote.grpc.pb.h"
+ #include "nix_remote.pb.h"
+ #include "options.hh"
++#include "parse-int.hh"
+ #include "sched-reactor.hh"
+ 
+ namespace nixgrpc {
+@@ -62,6 +69,60 @@ using nix::remote::WorkerMsgs;
+ 
+ namespace {
+ constexpr int minReconnectBackoffMs = 2'000;
++
++// One request to the service of the host that speaks to the resource manager
++// of the farm: a line there, lines back, and `ok` as the last one. Nothing: the
++// service did not do it.
++auto askRooms(const std::string & socket, const std::string & request) -> std::optional<std::vector<std::string>>
++{
++    try {
++        auto const sock = nix::connect(std::filesystem::path{socket});
++        nix::writeFull(sock.get(), request + "\n");
++        ::shutdown(sock.get(), SHUT_WR);
++        auto lines = nix::tokenizeString<std::vector<std::string>>(nix::drainFD(sock.get()), "\n");
++        if (!lines.empty() && lines.back() == "ok") {
++            lines.pop_back();
++            return lines;
++        }
++        logLine(LogLevel::info, {{"event", "rooms_request_failed"}, {"request", request}});
++    } catch (nix::Error & err) {
++        logLine(LogLevel::info, {{"event", "rooms_request_failed"}, {"request", request}, {"error", err.what()}});
++    }
++    return std::nullopt;
++}
++
++auto roomsOf(const std::string & socket) -> Dispatcher::Config::Rooms
++{
++    constexpr unsigned mebibyte = 20;
++    return {
++        .open = [socket](const sched::OpenRoom & ask) -> std::optional<uint64_t> {
++            // The resource manager counts in MiB.
++            auto const mib = (ask.memory + (uint64_t{1} << mebibyte) - 1) >> mebibyte;
++            auto const said = askRooms(
++                socket,
++                "open " + std::to_string(mib) + " " + std::to_string(ask.cpus) + " "
++                    + nix::concatStringsSep(",", ask.nodes));
++            if (!said || said->size() != 1) {
++                return std::nullopt;
++            }
++            return parseInt<uint64_t>(said->front());
++        },
++        .close = [socket](uint64_t room) -> void { askRooms(socket, "close " + std::to_string(room)); },
++        .live = [socket] -> std::optional<std::vector<uint64_t>> {
++            auto const said = askRooms(socket, "list");
++            if (!said) {
++                return std::nullopt;
++            }
++            std::vector<uint64_t> rooms;
++            for (const auto & line : *said) {
++                if (auto const room = parseInt<uint64_t>(line)) {
++                    rooms.push_back(*room);
++                }
++            }
++            return rooms;
++        },
++    };
++}
+ } // namespace
+ 
+ // ---------------------------------------------------------- SchedulerService
+@@ -182,6 +243,10 @@ Coordinator::Coordinator(const Options & options, Auth & auth, Metrics & metrics
+         std::unordered_set<std::string_view> seen;
+         std::erase_if(self.systems, [&seen](const std::string & system) -> bool { return !seen.insert(system).second; });
+         self.features.append_range(nix::settings.systemFeatures.get());
++        self.node = options.workerName;
++        self.rooms = options.buildRooms;
++        self.roomMemoryMost = options.roomMemoryMost;
++        self.roomCpusMost = options.roomCpusMost;
+         builder.emplace(std::move(self), metrics);
+         metrics.buildSlots(options.maxJobs);
+     }
+@@ -192,14 +257,26 @@ Coordinator::Coordinator(const Options & options, Auth & auth, Metrics & metrics
+                 return cache.holds(keys);
+             };
+         }
+-        dispatcher.emplace(
+-            Dispatcher::Config{
+-                .defaultSystem = nix::settings.thisSystem.get(),
+-                .present = std::move(present),
+-                .lookupThreads =
+-                    options.lookupThreads != 0 ? options.lookupThreads : Dispatcher::Config::defaultLookupThreads,
+-                .logLevel = options.logLevel},
+-            metrics);
++        Dispatcher::Config config{
++            .defaultSystem = nix::settings.thisSystem.get(),
++            .present = std::move(present),
++            .lookupThreads =
++                options.lookupThreads != 0 ? options.lookupThreads : Dispatcher::Config::defaultLookupThreads,
++            .logLevel = options.logLevel};
++        if (!options.rooms.empty()) {
++            config.rooms = roomsOf(options.rooms);
++            config.history.file = options.buildHistory;
++            if (options.buildMemoryUnknown != 0) {
++                config.history.unknownMemory = options.buildMemoryUnknown;
++            }
++            if (options.buildCpusUnknown != 0) {
++                config.history.unknownCpus = options.buildCpusUnknown;
++            }
++            if (options.roomMemoryShared != 0) {
++                config.placement.sharedMemory = options.roomMemoryShared;
++            }
++        }
++        dispatcher.emplace(std::move(config), metrics);
+         scheduler = std::make_unique<SchedulerService>(*dispatcher, auth, idle);
+         eds = std::make_unique<EdsService>(*dispatcher, auth, idle);
+     }
+diff --git a/src/daemon/dispatcher.cc b/src/daemon/dispatcher.cc
+index 599ac2c..5a3c197 100644
+--- a/src/daemon/dispatcher.cc
++++ b/src/daemon/dispatcher.cc
+@@ -40,6 +40,30 @@ namespace {
+ constexpr size_t maxSystemLen = 64;
+ constexpr double statsEveryMs = 1000;
+ constexpr double msPerSecond = 1000;
++constexpr double roomsEveryMs = 1000;
++// Between two rounds with the resource manager, however many drvs arrive.
++constexpr double roomsRestMs = 200;
++// Rounds between two questions for the rooms that the resource manager has.
++constexpr unsigned liveEvery = 10;
++constexpr std::chrono::seconds historyRest{30};
++constexpr unsigned mebibyte = 20;
++
++auto schedConfig(const Dispatcher::Config & config) -> sched::Config
++{
++    auto cfg = config.placement;
++    cfg.rooms = config.rooms.has_value();
++    return cfg;
++}
++
++auto toRooms(const google::protobuf::RepeatedPtrField<nix::remote::Room> & said) -> std::vector<sched::Room>
++{
++    std::vector<sched::Room> rooms;
++    rooms.reserve(static_cast<size_t>(said.size()));
++    for (const auto & room : said) {
++        rooms.push_back({.id = room.id(), .memory = room.memory(), .cpus = room.cpus()});
++    }
++    return rooms;
++}
+ // A client whose stream broke reconnects within its backoff and Wants its
+ // assigned drvs again. Until then their builds keep running.
+ } // namespace
+@@ -53,7 +77,15 @@ Dispatcher::Dispatcher(Config config_, Metrics & metrics)
+     , lookupCacheSeconds(metrics.lookupStage("cache"))
+     , lookupAsked(metrics.lookupSize("asked"))
+     , lookupPresent(metrics.lookupSize("present"))
++    , core(schedConfig(config))
++    , history(config.history)
+ {
++    if (config.rooms) {
++        metrics.declareEvent("build_memory_again");
++        if (!config.nowMs) {
++            roomsThread = std::thread([this] -> void { roomsLoop(); });
++        }
++    }
+     if (config.present) {
+         for (unsigned i = 0; i < config.lookupThreads; i++) {
+             lookupThreads.emplace_back([this] -> void { lookupLoop(); });
+@@ -76,10 +108,91 @@ Dispatcher::~Dispatcher()
+     {
+         const absl::MutexLock lock(mutex);
+         statsStop = true;
++        roomsStop = true;
+     }
+     if (statsThread.joinable()) {
+         statsThread.join();
+     }
++    if (roomsThread.joinable()) {
++        roomsThread.join();
++    }
++    if (auto const text = history.dump()) {
++        BuildHistory::write(history.file(), *text);
++    }
++}
++
++void Dispatcher::roomsLoop()
++{
++    for (;;) {
++        {
++            const Lock lock(*this);
++            if (mutex.AwaitWithTimeout(absl::Condition(&roomsStop), absl::Milliseconds(roomsRestMs))) {
++                return;
++            }
++            auto const due = [this] ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) -> bool { return roomsStop || roomsWake; };
++            mutex.AwaitWithTimeout(absl::Condition(&due), absl::Milliseconds(roomsEveryMs));
++            if (roomsStop) {
++                return;
++            }
++        }
++        // A failure of the resource manager is not the end of the scheduler.
++        try {
++            roomsRound();
++        } catch (std::exception & err) {
++            logLine(LogLevel::info, {{"event", "rooms_failed"}, {"error", err.what()}});
++        }
++    }
++}
++
++void Dispatcher::roomsRound()
++{
++    if (!config.rooms) {
++        return;
++    }
++    std::vector<sched::OpenRoom> open;
++    std::vector<uint64_t> close;
++    std::vector<uint64_t> before;
++    {
++        const Lock lock(*this);
++        roomsWake = false;
++        core.plan(nowMs(), open, close);
++        before = core.asked();
++    }
++    for (const auto & ask : open) {
++        auto const room = config.rooms->open(ask);
++        const Lock lock(*this);
++        if (room) {
++            core.opened(ask.token, *room);
++        } else {
++            core.refused(ask.token, nowMs());
++        }
++        log(
++            LogLevel::info,
++            {{"event", room ? "room_asked" : "room_refused"},
++             {"room", std::to_string(room.value_or(0))},
++             {"memory_mib", std::to_string(ask.memory >> mebibyte)},
++             {"cpus", std::to_string(ask.cpus)},
++             {"nodes", nix::concatStringsSep(",", ask.nodes)}});
++    }
++    for (auto const room : close) {
++        config.rooms->close(room);
++        logLine(LogLevel::info, {{"event", "room_closed"}, {"room", std::to_string(room)}});
++    }
++    if (++roomsRounds % liveEvery != 0 || before.empty()) {
++        return;
++    }
++    if (auto const live = config.rooms->live()) {
++        const Lock lock(*this);
++        core.alive(before, *live);
++    }
++}
++
++void Dispatcher::saveHistory(std::chrono::seconds rest)
++{
++    if (auto text = history.dump(rest)) {
++        // Not under the mutex: the file can be slow.
++        afterUnlock([file = history.file(), text = std::move(*text)] -> void { BuildHistory::write(file, text); });
++    }
+ }
+ 
+ void Dispatcher::statsLoop()
+@@ -119,6 +232,11 @@ void Dispatcher::tickLocked()
+     if (statsPending) {
+         exportStats(true);
+     }
++    if (config.rooms) {
++        saveHistory(historyRest);
++        auto const rooms = core.roomStats();
++        metrics.schedRooms(rooms.rooms, rooms.asked, rooms.memory, rooms.held);
++    }
+ }
+ 
+ void Dispatcher::lookupLoop()
+@@ -382,6 +500,9 @@ void Dispatcher::dispatchLocked()
+     // Each round with a drop has one worker fewer.
+     while (dispatchOnceLocked()) {
+     }
++    if (config.rooms && core.waitsForRoom()) {
++        roomsWake = true;
++    }
+     exportStats(false);
+ }
+ 
+@@ -399,6 +520,13 @@ auto Dispatcher::dispatchOnceLocked() -> bool
+         SchedCmd cmd;
+         cmd.mutable_expect()->set_drv_path(ent->drvPath);
+         cmd.mutable_expect()->set_assign_id(asg.assignId);
++        if (asg.room != 0) {
++            cmd.mutable_expect()->set_room(asg.room);
++            cmd.mutable_expect()->set_memory(asg.memory);
++            cmd.mutable_expect()->set_cores(asg.cores);
++            cmd.mutable_expect()->set_last(
++                BuildHistory::last(asg.memory, asg.cores, core.mostFor(ent->system, ent->features).memory));
++        }
+         auto const wit = workers.find(asg.worker);
+         if (wit == workers.end() || !wit->second->send(cmd)) {
+             // Worker stream died under us.
+@@ -426,7 +554,10 @@ auto Dispatcher::dispatchOnceLocked() -> bool
+              {"drv", ent->drvPath},
+              {"assign_id", std::to_string(asg.assignId)},
+              {"addr", wkr.addr},
+-             {"clients", std::to_string(asg.clients.size())}});
++             {"clients", std::to_string(asg.clients.size())},
++             {"room", std::to_string(asg.room)},
++             {"memory_mib", std::to_string(asg.memory >> mebibyte)},
++             {"cores", std::to_string(asg.cores)}});
+     }
+     return dropped;
+ }
+@@ -680,14 +811,19 @@ void Dispatcher::onWant(Client & client, const nix::remote::Want & want, bool ca
+         revokeOn(*wid, want.drv_path());
+         metrics.event("refused");
+     }
+-    auto res = core.want(
+-        client.id,
+-        {.drvPath = want.drv_path(),
+-         .inputs = {want.inputs().begin(), want.inputs().end()}, // string_views into `want`
+-         .system = system,
+-         .features = {want.required_features().begin(), want.required_features().end()},
+-         .cpHintMs = static_cast<double>(want.cp_hint_ms())},
+-        nowMs());
++    sched::Core::WantInfo info{
++        .drvPath = want.drv_path(),
++        .inputs = {want.inputs().begin(), want.inputs().end()}, // string_views into `want`
++        .system = system,
++        .features = {want.required_features().begin(), want.required_features().end()},
++        .cpHintMs = static_cast<double>(want.cp_hint_ms())};
++    if (config.rooms) {
++        auto const most = core.mostFor(system, info.features);
++        auto const wants = history.wants(buildName(system, want.drv_path()), most.memory, most.cpus);
++        info.need = wants.memory;
++        info.cpus = wants.cpus;
++    }
++    auto res = core.want(client.id, std::move(info), nowMs());
+     if (res.assigned) {
+         client.send(assignedMsg(res.drv));
+         return;
+@@ -763,13 +899,24 @@ void Dispatcher::onHello(Worker & worker, const nix::remote::Hello & hel)
+     if (auto const old = workers.find(wid); old != workers.end() && old->second != &worker) {
+         untrackLocked(wid);
+     }
++    std::vector<sched::Core::HelloInfo::Member> members;
++    for (const auto & run : hel.running()) {
++        if (run.room() != 0) {
++            members.push_back({.drvPath = run.drv_path(), .room = run.room(), .memory = run.memory()});
++        }
++    }
+     std::vector<sched::Core::Superseded> superseded;
+     worker.id = core.hello(
+         {.addr = hel.addr(),
+          .systems = std::move(systems),
+          .features = {hel.features().begin(), hel.features().end()},
+          .maxJobs = hel.max_jobs(),
+-         .running = std::move(running)},
++         .running = std::move(running),
++         .node = hel.node(),
++         .roomMemoryMost = hel.room_memory_most(),
++         .roomCpusMost = hel.room_cpus_most(),
++         .rooms = toRooms(hel.rooms()),
++         .members = std::move(members)},
+         superseded);
+     workers[*worker.id] = &worker;
+     membershipChangedLocked();
+@@ -783,7 +930,59 @@ void Dispatcher::onHello(Worker & worker, const nix::remote::Hello & hel)
+          {"addr", hel.addr()},
+          {"systems", nix::concatStringsSep(",", core.worker(*worker.id).systems)},
+          {"max_jobs", std::to_string(hel.max_jobs())},
+-         {"running", std::to_string(hel.running_size())}});
++         {"running", std::to_string(hel.running_size())},
++         {"node", hel.node()},
++         {"room_memory_most_mib", std::to_string(hel.room_memory_most() >> mebibyte)},
++         {"room_cpus_most", std::to_string(hel.room_cpus_most())},
++         {"rooms", std::to_string(hel.rooms_size())}});
++}
++
++void Dispatcher::outOfMemory(const sched::Core::Lease & lease)
++{
++    auto const drv = core.findDrv(lease.drvPath);
++    if (!drv) {
++        return;
++    }
++    const auto & ent = core.entry(*drv);
++    if (!ent || ent->worker != lease.worker || ent->assignId != lease.assignId) {
++        return;
++    }
++    auto const most = core.mostFor(ent->system, ent->features);
++    auto const name = buildName(ent->system, ent->drvPath);
++    auto const cores = ent->cores != 0 ? ent->cores : ent->cpus;
++    history.exceeded(name, ent->need, cores, most.memory);
++    auto const wants = history.wants(name, most.memory, most.cpus);
++    metrics.event("build_memory_again");
++    log(
++        LogLevel::info,
++        {{"event", "build_memory_again"},
++         {"drv", ent->drvPath},
++         {"name", name},
++         {"memory_mib", std::to_string(ent->need >> mebibyte)},
++         {"cores", std::to_string(cores)},
++         {"next_memory_mib", std::to_string(wants.memory >> mebibyte)},
++         {"next_cpus", std::to_string(wants.cpus)}});
++    core.needs(*drv, wants.memory, wants.cpus);
++}
++
++void Dispatcher::learn(const sched::Core::Lease & lease, const nix::remote::Done & done)
++{
++    auto const drv = core.findDrv(lease.drvPath);
++    if (!drv || done.memory_peak() == 0) {
++        return;
++    }
++    const auto & ent = core.entry(*drv);
++    if (!ent || ent->worker != lease.worker || ent->assignId != lease.assignId || ent->room == 0) {
++        return;
++    }
++    history.took(
++        buildName(ent->system, ent->drvPath),
++        {.memory = ent->need,
++         .cpus = ent->cores,
++         .peak = done.memory_peak(),
++         .cpuSeconds = done.cpu_seconds(),
++         .seconds = done.seconds()},
++        core.mostFor(ent->system, ent->features).memory);
+ }
+ 
+ // `workers` and Worker::id name each other, so they change together. A
+@@ -825,9 +1024,14 @@ void Dispatcher::onDone(sched::WorkerId wid, const nix::remote::Done & done)
+     }
+     log(LogLevel::info, fields);
+     if (done.outcome() == nix::remote::Done::GIVEN_BACK || done.outcome() == nix::remote::Done::NO_SHOW) {
++        bool const grows = config.rooms && done.reason() == nix::remote::Done::OUT_OF_MEMORY;
++        if (grows) {
++            outOfMemory(lease);
++        }
+         // The client uploads a missing input to this worker, which can then run the drv.
+-        bool const blameless =
+-            done.reason() == nix::remote::Done::DRAINING || done.reason() == nix::remote::Done::INPUT_UNAVAILABLE;
++        // A build that gets more memory can run on this worker too.
++        bool const blameless = grows || done.reason() == nix::remote::Done::DRAINING
++                               || done.reason() == nix::remote::Done::INPUT_UNAVAILABLE;
+         bool const held = core.giveBack(lease, blameless ? sched::GaveBack::worker : sched::GaveBack::drv);
+         if (held && done.reason() == nix::remote::Done::TRANSIENT_FAILURE) {
+             if (auto const rest = core.failed(wid, nowMs())) {
+@@ -849,6 +1053,9 @@ void Dispatcher::onDone(sched::WorkerId wid, const nix::remote::Done & done)
+         for (const auto & out : done.outputs()) {
+             outputs.emplace_back(out.path(), out.nar_size());
+         }
++        if (config.rooms) {
++            learn(lease, done);
++        }
+     }
+     core.done(lease, outputs);
+ }
+@@ -865,6 +1072,8 @@ void Dispatcher::workerMsgLocked(Worker & worker, const nix::remote::WorkerMsg &
+         core.setDraining(*worker.id, msg.load().draining());
+         membershipChangedLocked();
+         placeabilityChangedLocked();
++    } else if (msg.has_rooms()) {
++        core.rooms(*worker.id, toRooms(msg.rooms().rooms()), nowMs());
+     }
+ }
+ 
+diff --git a/src/daemon/dispatcher.hh b/src/daemon/dispatcher.hh
+index 9db10c1..4dee20f 100644
+--- a/src/daemon/dispatcher.hh
++++ b/src/daemon/dispatcher.hh
+@@ -30,6 +30,7 @@
+ #include <prometheus/counter.h>
+ #include <prometheus/gauge.h>
+ 
++#include "build-history.hh"
+ #include "logfmt.hh"
+ #include "metrics.hh"
+ #include "nix_remote.pb.h"
+@@ -57,6 +58,23 @@ public:
+         // Unset: the steady clock, and the dispatcher calls tick() itself
+         // every second. Set: the caller owns time and calls tick().
+         std::function<double()> nowMs;
++
++        // The resource manager of the farm. With it, a build runs in a room:
++        // a share of a node with the memory and the CPUs that builds of its
++        // name needed before. The calls may block.
++        struct Rooms
++        {
++            // The id of a new room, or nothing when the resource manager gives none.
++            std::function<std::optional<uint64_t>(const sched::OpenRoom &)> open;
++            // Takes a room back, also one that no node has yet.
++            std::function<void(uint64_t)> close;
++            // The ids of the rooms that it has, on a node or not yet. Nothing: no answer.
++            std::function<std::optional<std::vector<uint64_t>>()> live;
++        };
++        std::optional<Rooms> rooms; // unset: a worker runs a build when it has a free slot
++        // Its `rooms` follows the member above.
++        sched::Config placement;
++        BuildHistory::Config history;
+     };
+ 
+     Dispatcher(Config config, Metrics & metrics);
+@@ -111,6 +129,11 @@ public:
+     // What is due by now: revokes builds whose last client stayed away.
+     void tick();
+ 
++    // One round with the resource manager: asks for the rooms that the queue
++    // needs and gives back the ones that no build used for some time. With
++    // rooms and its own clock, the dispatcher runs the rounds itself.
++    void roomsRound();
++
+     // Tell every connected peer the streams are about to close on purpose.
+     void restarting();
+     void serving();
+@@ -164,6 +187,7 @@ private:
+     std::unordered_map<int, prometheus::Counter *> doneByOutcome ABSL_GUARDED_BY(mutex);
+     std::vector<std::function<void()>> deferred ABSL_GUARDED_BY(mutex);
+     sched::Core core ABSL_GUARDED_BY(mutex);
++    BuildHistory history ABSL_GUARDED_BY(mutex);
+     std::unordered_map<sched::ClientId, ClientSend> clients ABSL_GUARDED_BY(mutex);
+     // The live session of each worker. A stale one, replaced by a re-Hello, is not here.
+     std::unordered_map<sched::WorkerId, Worker *> workers ABSL_GUARDED_BY(mutex);
+@@ -194,6 +218,11 @@ private:
+     bool statsPending ABSL_GUARDED_BY(mutex) = false;
+     bool statsStop ABSL_GUARDED_BY(mutex) = false;
+     std::thread statsThread;
++    // Drvs wait for a room: the next round does not wait for its time.
++    bool roomsWake ABSL_GUARDED_BY(mutex) = false;
++    bool roomsStop ABSL_GUARDED_BY(mutex) = false;
++    std::thread roomsThread;
++    unsigned roomsRounds = 0; // of the one thread that runs the rounds
+ 
+     [[nodiscard]] auto nowMs() const -> double;
+     // Log lines of the current critical section. Lock writes them once the
+@@ -209,6 +238,12 @@ private:
+     void applyClientMsgs(Client & client, const nix::remote::ClientMsgs & msgs, const std::vector<bool> & cached);
+     void lookupLoop();
+     void statsLoop();
++    void roomsLoop();
++    // The build of the lease took more memory than it had: the next one gets more.
++    ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void outOfMemory(const sched::Core::Lease & lease);
++    // The build of the lease ended well: the history keeps what it took.
++    ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void learn(const sched::Core::Lease & lease, const nix::remote::Done & done);
++    ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void saveHistory(std::chrono::seconds rest);
+     // Run dispatch and deliver Expect (first) and Assigned.
+     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void dispatchLocked();
+     // True if it dropped a worker, whose derivations are then queued again.
+diff --git a/src/daemon/main.cc b/src/daemon/main.cc
+index 06989dd..5bf4ba8 100644
+--- a/src/daemon/main.cc
++++ b/src/daemon/main.cc
+@@ -23,6 +23,7 @@
+ #include <functional>
+ #include <future>
+ #include <filesystem>
++#include <format>
+ #include <map>
+ #include <memory>
+ #include <mutex>
+@@ -133,6 +134,8 @@ class NixRemoteService final : public nix::remote::NixRemote::Service
+     nixgrpc::Auth & auth;
+     nixgrpc::Backends backends;
+     nixgrpc::Coordinator & coord;
++    // The memory that the rooms give the running builds of this worker together.
++    std::atomic<uint64_t> memoryHeld{0};
+ 
+     nixgrpc::LocalStore local;
+     nixgrpc::UploadClaims uploads;
+@@ -322,7 +325,7 @@ public:
+     }
+ 
+     NixRemoteService(
+-        std::string socketPath,
++        nixgrpc::Backends backends,
+         std::string storeUri,
+         std::string workerName,
+         nixgrpc::Metrics & metrics,
+@@ -335,7 +338,7 @@ public:
+         , idle(idle)
+         , logLevel(logLevel)
+         , auth(auth)
+-        , backends{.socketPath = std::move(socketPath)}
++        , backends(std::move(backends))
+         , coord(coord)
+         , local(std::move(storeUri))
+     {
+@@ -852,6 +855,40 @@ public:
+         std::string missingInput; // out: the input that could not be fetched
+     };
+ 
++    // The room of one build, and what the build took there.
++    struct Run
++    {
++        std::optional<nixgrpc::Backends::Place> place;
++        // The farm has no more memory for the build.
++        bool last = false;
++        nixgrpc::Builder::Took took;
++        // The build took more memory than it had: the scheduler gives the next one more.
++        bool outOfMemory = false;
++    };
++
++    // Counts the memory of one build in a room while the build runs.
++    class Holding
++    {
++        NixRemoteService & service;
++        uint64_t amount;
++
++    public:
++        Holding(NixRemoteService & service, uint64_t amount)
++            : service(service)
++            , amount(amount)
++        {
++            service.metrics.memoryHeld(service.memoryHeld += amount);
++        }
++        Holding(const Holding &) = delete;
++        Holding(Holding &&) = delete;
++        auto operator=(const Holding &) -> Holding & = delete;
++        auto operator=(Holding &&) -> Holding & = delete;
++        ~Holding()
++        {
++            service.metrics.memoryHeld(service.memoryHeld -= amount);
++        }
++    };
++
+     // Second caller for a drv that already builds here: wait for its result.
+     static auto attach(const Caller & caller, nixgrpc::Expected::Shared & shared) -> std::optional<std::string>
+     {
+@@ -992,7 +1029,11 @@ public:
+         auto reason = nix::remote::Done::REASON_UNSPECIFIED;
+         std::vector<std::pair<std::string, uint64_t>> outputs;
+         std::string wire;
+-        auto const report = [&] -> void { builder.finished(drvName, outcome, outputs, wire, reason); };
++        Run run{.last = adm->last};
++        if (adm->room != 0) {
++            run.place = nixgrpc::Backends::Place{.room = adm->room, .memory = adm->memory, .cores = adm->cores};
++        }
++        auto const report = [&] -> void { builder.finished(drvName, outcome, outputs, wire, reason, run.took); };
+         auto const tee = [&](const nixgrpc::BuildEvent & event) -> void {
+             adm->shared->logged(static_cast<nixgrpc::SpillKind>(event.kind), event.text);
+         };
+@@ -1001,14 +1042,14 @@ public:
+             auto status =
+                 buildExpected(
+                     caller, *adm->shared, localStore, drvPath, drv, mode, limits, tee, inputs, outPaths, done, outcome,
+-                    outputs);
++                    outputs, run);
+             // No result to share unless the build produced one: attachers of a
+             // failed owner must retry, not return an empty Done as success.
+             if (status.ok()) {
+                 wire = done.SerializeAsString();
+             } else if (auto const why = giveBackReason(status)) {
+                 outcome = nix::remote::Done::GIVEN_BACK;
+-                reason = *why;
++                reason = run.outOfMemory ? nix::remote::Done::OUT_OF_MEMORY : *why;
+             } else {
+                 outcome = nix::remote::Done::FAILED;
+             }
+@@ -1054,7 +1095,8 @@ public:
+         const std::map<std::string, nix::StorePath> & outPaths,
+         nix::remote::BuildDerivationDone & done,
+         nix::remote::Done::Outcome & outcome,
+-        std::vector<std::pair<std::string, uint64_t>> & outputs) -> grpc::Status
++        std::vector<std::pair<std::string, uint64_t>> & outputs,
++        Run & run) -> grpc::Status
+     {
+         // A build that ran so long when its last client left runs to its end,
+         // as the scheduler expects: the next client finds it here or in the cache.
+@@ -1085,11 +1127,21 @@ public:
+         }
+         nix::BuildResult res;
+         log({.text = workerName + ": building " + std::string(drvPath.to_string())});
++        std::optional<nixgrpc::BuildUsage> usage;
+         try {
+             phase.next("build");
+             nixgrpc::Metrics::Held const building(metrics, "build_slot");
+-            res = backends.storedBuild(cancelled, localStore, drvPath, mode, limits, log);
++            Holding const holding(*this, run.place ? run.place->memory : 0);
++            auto const started = std::chrono::steady_clock::now();
++            res = backends.storedBuild(cancelled, localStore, drvPath, mode, limits, run.place, log, usage);
++            run.took.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+             phase.done();
++        } catch (nixgrpc::RoomGone & err) {
++            if (cancelled()) {
++                throw nixgrpc::CancelledWait("build interrupted");
++            }
++            // Another room holds the build.
++            return {grpc::StatusCode::UNAVAILABLE, err.what()};
+         } catch (nix::Error &) {
+             if (cancelled()) {
+                 throw nixgrpc::CancelledWait("build interrupted");
+@@ -1101,6 +1153,37 @@ public:
+             // "failed: signal 9" result out before the socket closed.
+             throw nixgrpc::CancelledWait("build interrupted");
+         }
++        if (usage && run.place) {
++            constexpr unsigned mebibyte = 20;
++            run.took.memoryPeak = usage->memoryPeak;
++            run.took.cpuSeconds = usage->cpuSeconds;
++            metrics.usage(usage->memoryPeak, usage->cpuSeconds);
++            nixgrpc::logLine(
++                nixgrpc::LogLevel::info,
++                {{"event", "build_usage"},
++                 {"drv", std::string(drvPath.to_string())},
++                 {"result", usage->result},
++                 {"room", std::to_string(run.place->room)},
++                 {"memory_limit", std::to_string(run.place->memory)},
++                 {"memory_peak", std::to_string(usage->memoryPeak)},
++                 {"cores", std::to_string(run.place->cores)},
++                 {"cpu_s", std::format("{:.2f}", usage->cpuSeconds)},
++                 {"wall_s", std::format("{:.2f}", run.took.seconds)}});
++            if (usage->overItsLimit()) {
++                auto const had = run.place->memory >> mebibyte;
++                if (!run.last) {
++                    run.outOfMemory = true;
++                    return {
++                        grpc::StatusCode::UNAVAILABLE,
++                        std::format("the build took more than {} MiB of memory, it starts again with more", had)};
++                }
++                res = nixcompat::failed(
++                    nixcompat::FailureStatus::MiscFailure,
++                    std::format(
++                        "the build took more than {} MiB of memory with one CPU, and the farm has no more for one build",
++                        had));
++            }
++        }
+         metrics.event(nixcompat::succeeded(res) ? "built" : "build_failed");
+         if (auto const status = nixcompat::failureStatus(res)) {
+             metrics.buildFailure(nixcompat::failureStatusName(*status));
+@@ -1350,6 +1433,16 @@ auto sandboxPolicy(const nixgrpc::Options & options, bool listenFdsEmpty) -> nix
+         policy.writePaths.push_back(CanonicalPath::from(path));
+     }
+     policy.connectSockets.push_back(CanonicalPath::from(options.socketPath));
++    if (!options.buildRooms.empty()) {
++        // Each room has its socket in a directory of its own below this one.
++        policy.connectSockets.push_back(CanonicalPath::from(fs::path(options.buildRooms) / "socket"));
++    }
++    if (!options.rooms.empty()) {
++        policy.connectSockets.push_back(CanonicalPath::from(options.rooms));
++    }
++    if (!options.buildHistory.empty()) {
++        policy.writePaths.push_back(CanonicalPath::from(fs::path(options.buildHistory).parent_path()));
++    }
+ 
+     // Only what the daemon binds itself: systemd hands over the main listener.
+     // An address we cannot read a TCP port from leaves binding unrestricted.
+@@ -1467,9 +1560,18 @@ try {
+          {"scheduler_addr", options.schedulerAddr},
+          {"advertise", options.advertise},
+          {"niks3", options.niks3.url},
+-         {"max_jobs", std::to_string(options.maxJobs)}});
++         {"max_jobs", std::to_string(options.maxJobs)},
++         {"rooms", options.rooms},
++         {"build_rooms", options.buildRooms}});
+     NixRemoteService service(
+-        options.socketPath, options.storeUri, options.workerName, metrics, idle, options.logLevel, auth, coord);
++        {.socketPath = options.socketPath, .buildRooms = options.buildRooms, .buildResults = options.buildResults},
++        options.storeUri,
++        options.workerName,
++        metrics,
++        idle,
++        options.logLevel,
++        auth,
++        coord);
+ 
+     grpc::EnableDefaultHealthCheckService(true);
+     grpc::ServerBuilder builder;
+diff --git a/src/daemon/metrics.hh b/src/daemon/metrics.hh
+index d939e68..3b8c050 100644
+--- a/src/daemon/metrics.hh
++++ b/src/daemon/metrics.hh
+@@ -78,6 +78,23 @@ class Metrics
+              .Name("nix_grpc_build_input_seconds")
+              .Help("Wall time one build spent fetching its missing inputs")
+              .Register(*registry);
++    prometheus::Family<prometheus::Histogram> * memoryPeak =
++        &prometheus::BuildHistogram()
++             .Name("nix_grpc_build_memory_peak_bytes")
++             .Help("Most memory that one build held in its room")
++             .Register(*registry);
++    prometheus::Gauge * memoryHeldGauge =
++        &prometheus::BuildGauge()
++             .Name("nix_grpc_build_memory_held_bytes")
++             .Help("Memory that the rooms give the running builds of this worker together")
++             .Register(*registry)
++             .Add({});
++    prometheus::Counter * cpuSecondsCtr =
++        &prometheus::BuildCounter()
++             .Name("nix_grpc_build_cpu_seconds_total")
++             .Help("CPU time that the builds took in their rooms")
++             .Register(*registry)
++             .Add({});
+     prometheus::Family<prometheus::Gauge> * inflight =
+         &prometheus::BuildGauge()
+              .Name("nix_grpc_inflight")
+@@ -263,6 +280,23 @@ public:
+         double seconds = 0;
+     };
+ 
++    // What one build took in its room.
++    void usage(uint64_t memoryPeakBytes, double cpuSeconds)
++    {
++        constexpr double mebibyte = 1024.0 * 1024;
++        // NOLINTNEXTLINE(*-magic-numbers)
++        static const prometheus::Histogram::BucketBoundaries sizes{
++            64 * mebibyte,   256 * mebibyte,   1024 * mebibyte,  2048 * mebibyte, 4096 * mebibyte,
++            8192 * mebibyte, 16384 * mebibyte, 32768 * mebibyte, 65536 * mebibyte};
++        memoryPeak->Add({}, sizes).Observe(static_cast<double>(memoryPeakBytes));
++        cpuSecondsCtr->Increment(cpuSeconds);
++    }
++
++    void memoryHeld(uint64_t bytes) const
++    {
++        memoryHeldGauge->Set(static_cast<double>(bytes));
++    }
++
+     void inputs(const Inputs & counted)
+     {
+         inputsCtr->Add({{"state", "local"}}).Increment(static_cast<double>(counted.wanted - counted.fetched));
+@@ -307,6 +341,16 @@ public:
+         sched->Add({{"kind", "clients"}}).Increment(delta);
+     }
+ 
++    // The rooms that the workers have, the ones that the scheduler waits for,
++    // the memory of the first and how much of it builds hold.
++    void schedRooms(size_t rooms, size_t asked, uint64_t memory, uint64_t held) const
++    {
++        sched->Add({{"kind", "rooms"}}).Set(static_cast<double>(rooms));
++        sched->Add({{"kind", "rooms_asked"}}).Set(static_cast<double>(asked));
++        sched->Add({{"kind", "room_memory_bytes"}}).Set(static_cast<double>(memory));
++        sched->Add({{"kind", "room_memory_held_bytes"}}).Set(static_cast<double>(held));
++    }
++
+     // `listen` empty: keep counting but do not serve /metrics.
+     explicit Metrics(const std::string & listen)
+     {
+diff --git a/src/daemon/options.cc b/src/daemon/options.cc
+index 0448789..06beefd 100644
+--- a/src/daemon/options.cc
++++ b/src/daemon/options.cc
+@@ -236,6 +236,32 @@ auto parseOptions(const std::vector<std::string_view> & args) -> Options
+                 throw nix::Error("--max-jobs expects an integer in 1..%d", sched::FreeIndex::maxSlots);
+             }
+             options.maxJobs = *jobs;
++        } else if (arg == "--build-rooms") {
++            options.buildRooms = next();
++        } else if (arg == "--build-results") {
++            options.buildResults = next();
++        } else if (arg == "--room-memory-most") {
++            options.roomMemoryMost = parseSize(next());
++        } else if (arg == "--room-cpus-most") {
++            auto cpus = parseInt<unsigned>(next());
++            if (!cpus || *cpus < 1) {
++                throw nix::Error("--room-cpus-most expects a positive integer");
++            }
++            options.roomCpusMost = *cpus;
++        } else if (arg == "--rooms") {
++            options.rooms = next();
++        } else if (arg == "--build-history") {
++            options.buildHistory = next();
++        } else if (arg == "--build-memory-unknown") {
++            options.buildMemoryUnknown = parseSize(next());
++        } else if (arg == "--build-cpus-unknown") {
++            auto cpus = parseInt<unsigned>(next());
++            if (!cpus || *cpus < 1) {
++                throw nix::Error("--build-cpus-unknown expects a positive integer");
++            }
++            options.buildCpusUnknown = *cpus;
++        } else if (arg == "--room-memory-shared") {
++            options.roomMemoryShared = parseSize(next());
+         } else if (arg == "--lookup-threads") {
+             auto threads = parseInt<unsigned>(next());
+             if (!threads || *threads < 1 || *threads > maxLookupThreads) {
+@@ -261,6 +287,23 @@ auto parseOptions(const std::vector<std::string_view> & args) -> Options
+     if (!options.schedulerTokenFile.empty() && options.schedulerAddr.starts_with(plaintextScheme)) {
+         throw nix::Error("--scheduler-token-file with --scheduler http:// would send the token in clear");
+     }
++    if (options.buildRooms.empty() != options.buildResults.empty()
++        || options.buildRooms.empty() != (options.roomMemoryMost == 0)
++        || options.buildRooms.empty() != (options.roomCpusMost == 0)) {
++        throw nix::Error("--build-rooms, --build-results, --room-memory-most and --room-cpus-most need each other");
++    }
++    if (!options.buildRooms.empty() && !options.builder) {
++        throw nix::Error("--build-rooms needs --role builder");
++    }
++    if (options.rooms.empty()
++        && (!options.buildHistory.empty() || options.buildMemoryUnknown != 0 || options.buildCpusUnknown != 0
++            || options.roomMemoryShared != 0)) {
++        throw nix::Error(
++            "--build-history, --build-memory-unknown, --build-cpus-unknown and --room-memory-shared need --rooms");
++    }
++    if (!options.rooms.empty() && !options.scheduler) {
++        throw nix::Error("--rooms needs --role scheduler");
++    }
+     if (!options.builder && !options.scheduler) {
+         throw nix::Error("--role: need at least one of builder, scheduler");
+     }
+diff --git a/src/daemon/options.hh b/src/daemon/options.hh
+index 81baaf1..a50be3f 100644
+--- a/src/daemon/options.hh
++++ b/src/daemon/options.hh
+@@ -23,6 +23,26 @@ struct Options
+     std::string listen = "0.0.0.0:50051";
+     std::optional<std::chrono::seconds> idleTimeout;
+     std::string socketPath = "/nix/var/nix/daemon-socket/socket";
++    // Builder: the directory in which each room of the node has a directory
++    // of its id, with the socket on which the room starts one nix-daemon for
++    // each build, and the directory in which a room leaves what a build took.
++    // Empty: builds use socketPath, and the scheduler has no rooms.
++    std::string buildRooms;
++    std::string buildResults;
++    // Builder: the most memory and CPUs that one room on its node can have.
++    uint64_t roomMemoryMost = 0;
++    unsigned roomCpusMost = 0;
++    // Scheduler: the socket of the service that asks the resource manager of
++    // the farm for rooms and gives them back. Empty: a worker runs a build
++    // when it has a free slot.
++    std::string rooms;
++    // Scheduler: file that keeps what the builds of each name needed. Empty: a restart forgets it.
++    std::string buildHistory;
++    // Scheduler: memory and CPUs for a build of a name that the farm did not build before. 0: the default.
++    uint64_t buildMemoryUnknown = 0;
++    unsigned buildCpusUnknown = 0;
++    // Scheduler: the most memory of a room for more than one build. 0: the default.
++    uint64_t roomMemoryShared = 0;
+     // Store URI for the native bulk RPCs. Defaults to the proxy socket.
+     std::string storeUri;
+     std::string tlsCert;
+diff --git a/src/daemon/scheduler.hh b/src/daemon/scheduler.hh
+index 4903bd9..4cd249d 100644
+--- a/src/daemon/scheduler.hh
++++ b/src/daemon/scheduler.hh
+@@ -4,6 +4,11 @@
+ // per dispatch; a worker offering several systems sits in each index.
+ // Inputs arrive from the network, so every id is range-checked and every
+ // state transition tolerates duplicates and stale messages.
++//
++// With rooms, a worker runs a build only in a room: a share of its node that
++// the resource manager of the farm gave for builds. A drv goes to a room with
++// enough free memory for it. A drv that no room holds waits apart from the
++// queue, and plan() says which rooms the resource manager is asked for.
+ 
+ #include <algorithm>
+ #include <array>
+@@ -548,6 +553,63 @@ struct Config
+     double ageWeight = defaultAgeWeight;     // cp_hint ms per ms waited
+     double faninWeight = defaultFaninWeight; // cp_hint ms per extra follower
+     double locLambda = defaultLocLambda;     // input bytes a fully free worker is worth
++
++    static constexpr uint64_t defaultSharedMemory = uint64_t{8} << 30U;
++    static constexpr double defaultRoomIdleMs = 30e3;
++    static constexpr double defaultOpenRestMs = 10e3;
++    static constexpr size_t defaultRoomsAsked = 16;
++    // Builds run in rooms. False: a worker runs a build when it has a free slot.
++    bool rooms = false;
++    // The most memory of a room that is asked for more than one drv. A drv
++    // that needs more gets a room of its own.
++    uint64_t sharedMemory = defaultSharedMemory;
++    // A room that had no build for so long goes back to the resource manager.
++    double roomIdleMs = defaultRoomIdleMs;
++    // After a refusal, the resource manager is asked again after so long.
++    double openRestMs = defaultOpenRestMs;
++    // Rooms that the scheduler waits for at the same time.
++    size_t roomsAsked = defaultRoomsAsked;
++};
++
++// A share of a node for builds. The builds that are placed in it hold no more
++// memory together than it has.
++struct Room
++{
++    uint64_t id = 0;
++    uint64_t memory = 0; // bytes
++    uint32_t cpus = 0;
++    uint64_t held = 0;
++    uint32_t members = 0;
++    double idleSinceMs = 0; // when its last build left, or when it came
++    // The resource manager was told to take it back, at closeAskedMs.
++    bool closing = false;
++    double closeAskedMs = 0;
++
++    [[nodiscard]] auto space() const -> uint64_t
++    {
++        return memory - std::min(memory, held);
++    }
++};
++
++// A room that the scheduler asked for and that no worker has yet.
++struct PendingRoom
++{
++    uint64_t token = 0;
++    uint64_t id = 0; // 0: the resource manager did not answer yet
++    std::string system;
++    std::string featureKey;
++    uint64_t memory = 0;
++    uint32_t cpus = 0;
++    double wantedMs = 0; // the last time that a waiting drv counted on it
++};
++
++// A request to the resource manager: a room on one of the nodes.
++struct OpenRoom
++{
++    uint64_t token = 0;
++    uint64_t memory = 0;
++    uint32_t cpus = 0;
++    std::vector<std::string> nodes;
+ };
+ 
+ struct Assign
+@@ -556,6 +618,10 @@ struct Assign
+     WorkerId worker = 0;
+     uint64_t assignId = 0;
+     std::vector<ClientId> clients;
++    // With rooms: where the build runs, the memory that it has there and its CPUs.
++    uint64_t room = 0;
++    uint64_t memory = 0;
++    uint32_t cores = 0;
+ };
+ 
+ struct Entry
+@@ -574,6 +640,14 @@ struct Entry
+     double holdDueMs = 0;     // when its latest hold ends
+     double placedMs = 0;      // when it got its worker; 0 for one that a worker reported
+     std::vector<WorkerId> givers; // could not run it, latest last
++    // With rooms: the memory and the CPUs that its build gets.
++    uint64_t need = 0;
++    uint32_t cpus = 0;
++    // While it has a worker: its room, what it holds there and its CPUs there.
++    uint64_t room = 0;
++    uint64_t roomHeld = 0;
++    uint32_t cores = 0;
++    bool waitsRoom = false; // no room holds it: it is off the queue
+ };
+ 
+ // What a give-back says: the worker takes no builds at all right now, or it
+@@ -592,6 +666,12 @@ struct Worker
+     uint32_t failures = 0;
+     std::optional<double> restsUntilMs;
+     std::vector<DrvId> running;
++    // With rooms: the name of its node for the resource manager, the most
++    // that one room on the node can have, and the rooms that it has.
++    std::string node;
++    uint64_t roomMemoryMost = 0;
++    uint32_t roomCpusMost = 0;
++    std::vector<Room> rooms;
+ 
+     // A worker that says Hello with max_jobs 0 is up but runs nothing.
+     [[nodiscard]] auto serves() const -> bool
+@@ -698,6 +778,9 @@ public:
+         std::string_view system;
+         std::vector<std::string> features;
+         double cpHintMs = 0;
++        // With rooms: the memory and the CPUs of its build.
++        uint64_t need = 0;
++        uint32_t cpus = 0;
+     };
+ 
+     // Caller handled the cache-hit case already.
+@@ -724,6 +807,10 @@ public:
+             slot->features = std::move(info.features);
+             slot->featureKey = featureSetKey(slot->features);
+         }
++        if (slot->worker == noWorker && info.need != 0) {
++            slot->need = info.need;
++            slot->cpus = info.cpus;
++        }
+         // Followers of an assigned drv are told again if its worker vanishes.
+         if (std::ranges::find(slot->followers, client) == slot->followers.end()) {
+             slot->followers.push_back(client);
+@@ -848,6 +935,19 @@ public:
+         std::vector<std::string> features;
+         uint32_t maxJobs = 0;
+         std::vector<std::pair<std::string_view, uint64_t>> running; // running + expecting, with assignId
++        // With rooms.
++        std::string_view node;
++        uint64_t roomMemoryMost = 0;
++        uint32_t roomCpusMost = 0;
++        std::vector<Room> rooms; // id, memory and cpus
++        // Those of `running` that are in a room, and the memory that they have there.
++        struct Member
++        {
++            std::string_view drvPath;
++            uint64_t room = 0;
++            uint64_t memory = 0;
++        };
++        std::vector<Member> members;
+     };
+ 
+     // A reported drv that followers wait for: the caller sends them a fresh
+@@ -868,6 +968,20 @@ public:
+         down(wid);
+         auto & wkr = workers.at(wid);
+         auto const before = std::exchange(wkr.running, {});
++        // The builds that it still has say again where they are.
++        for (auto const drv : before) {
++            if (auto & slot = entries.at(drv); slot && slot->worker == wid) {
++                slot->room = 0;
++                slot->roomHeld = 0;
++            }
++        }
++        wkr.node = std::string(info.node);
++        wkr.roomMemoryMost = info.roomMemoryMost;
++        wkr.roomCpusMost = info.roomCpusMost;
++        wkr.rooms.clear();
++        for (const auto & room : info.rooms) {
++            wkr.rooms.push_back(arrived(room));
++        }
+         wkr.up = true;
+         workersUp_++;
+         wkr.draining = false;
+@@ -905,10 +1019,279 @@ public:
+                 unplace(drv);
+             }
+         }
++        for (const auto & member : info.members) {
++            auto const drv = findDrv(member.drvPath);
++            if (!drv) {
++                continue;
++            }
++            if (auto & slot = entries.at(*drv); slot && slot->worker == wid) {
++                slot->need = member.memory;
++                join(*slot, wid, member.room);
++            }
++        }
++        roomsChanged = true;
+         refreshFree(wid);
+         return wid;
+     }
+ 
++    // The rooms that the worker has now.
++    void rooms(WorkerId wid, const std::vector<Room> & said, double nowMs)
++    {
++        heardMs = std::max(heardMs, nowMs);
++        auto & wkr = workers.at(wid);
++        std::vector<Room> next;
++        next.reserve(said.size());
++        for (const auto & room : said) {
++            auto const * const known = roomOf(wkr, room.id);
++            next.push_back(known != nullptr ? *known : arrived(room));
++        }
++        // The builds of a room that is gone end without a word of the scheduler.
++        for (auto const drv : wkr.running) {
++            auto & slot = entries.at(drv);
++            if (slot && slot->worker == wid && slot->room != 0
++                && std::ranges::none_of(next, [&](const Room & room) -> bool { return room.id == slot->room; })) {
++                slot->room = 0;
++                slot->roomHeld = 0;
++            }
++        }
++        wkr.rooms = std::move(next);
++        roomsChanged = true;
++    }
++
++    // The memory and the CPUs of the build of a drv: for the next time that it gets a room.
++    void needs(DrvId drv, uint64_t need, uint32_t cpus)
++    {
++        if (auto & slot = entries.at(drv)) {
++            slot->need = need;
++            slot->cpus = cpus;
++        }
++    }
++
++    // The most that one room can have on a worker that offers the system and the features.
++    struct Most
++    {
++        uint64_t memory = 0;
++        uint32_t cpus = 0;
++    };
++
++    [[nodiscard]] auto mostFor(std::string_view system, const std::vector<std::string> & features) const -> Most
++    {
++        Most most;
++        for (const auto & wkr : workers) {
++            if (wkr.serves() && offers(wkr, system, features)) {
++                most.memory = std::max(most.memory, wkr.roomMemoryMost);
++                most.cpus = std::max(most.cpus, wkr.roomCpusMost);
++            }
++        }
++        return most;
++    }
++
++    // The rooms that the waiting drvs need and that nobody asked for yet go to
++    // `open`. The rooms that no build used for some time go to `close`.
++    void plan(double nowMs, std::vector<OpenRoom> & open, std::vector<uint64_t> & close)
++    {
++        constexpr double closeAgainMs = 60e3;
++        heardMs = std::max(heardMs, nowMs);
++        if (!cfg.rooms) {
++            return;
++        }
++        std::erase_if(roomWait, [&](DrvId drv) -> bool {
++            const auto & slot = entries.at(drv);
++            return !slot || !slot->waitsRoom;
++        });
++        // The most urgent first.
++        std::vector<std::pair<double, DrvId>> waiting;
++        waiting.reserve(roomWait.size());
++        for (auto const drv : roomWait) {
++            waiting.emplace_back(prio(*entries.at(drv)), drv);
++        }
++        std::ranges::sort(waiting);
++        auto const twice = std::ranges::unique(waiting);
++        waiting.erase(twice.begin(), twice.end());
++
++        struct Draft
++        {
++            const Entry * first;
++            uint64_t memory;
++            uint64_t most;
++            uint32_t cpus;
++        };
++        std::vector<Draft> drafts;
++        // Of each room that the scheduler waits for: what the drvs before did not count on.
++        std::vector<uint64_t> left;
++        left.reserve(pending.size());
++        for (const auto & ask : pending) {
++            left.push_back(ask.memory);
++        }
++        auto const sameSet = [](const Entry & ent, const std::string & system, const std::string & featureKey) -> bool {
++            return ent.system == system && ent.featureKey == featureKey;
++        };
++        for (const auto & [key, drv] : waiting) {
++            auto & ent = *entries.at(drv);
++            auto const most = mostFor(ent.system, ent.features);
++            if (most.memory == 0) {
++                continue; // no worker has rooms for it now
++            }
++            ent.need = std::min(ent.need, most.memory);
++            ent.cpus = std::clamp<uint32_t>(ent.cpus, 1, std::max<uint32_t>(most.cpus, 1));
++            bool counted = false;
++            for (size_t idx = 0; idx < pending.size() && !counted; idx++) {
++                auto & ask = pending.at(idx);
++                if (sameSet(ent, ask.system, ask.featureKey) && left.at(idx) >= ent.need) {
++                    left.at(idx) -= ent.need;
++                    ask.wantedMs = nowMs;
++                    counted = true;
++                }
++            }
++            for (size_t idx = 0; idx < drafts.size() && !counted; idx++) {
++                auto & draft = drafts.at(idx);
++                if (sameSet(ent, draft.first->system, draft.first->featureKey) && draft.memory + ent.need <= draft.most) {
++                    draft.memory += ent.need;
++                    draft.cpus += ent.cpus;
++                    counted = true;
++                }
++            }
++            if (counted || nowMs < opensAfterMs || pending.size() + drafts.size() >= cfg.roomsAsked) {
++                continue;
++            }
++            drafts.push_back(
++                {.first = &ent,
++                 .memory = ent.need,
++                 .most = std::max(ent.need, std::min(cfg.sharedMemory, most.memory)),
++                 .cpus = ent.cpus});
++        }
++        for (const auto & draft : drafts) {
++            auto const holds = [&](const Worker & wkr) -> bool {
++                return wkr.serves() && !wkr.node.empty() && offers(wkr, *draft.first) && wkr.roomMemoryMost >= draft.memory;
++            };
++            // No more CPUs than a node with so much memory has.
++            uint32_t cpusMost = 1;
++            for (const auto & wkr : workers) {
++                if (holds(wkr)) {
++                    cpusMost = std::max(cpusMost, wkr.roomCpusMost);
++                }
++            }
++            OpenRoom ask{
++                .token = ++lastToken, .memory = draft.memory, .cpus = std::clamp<uint32_t>(draft.cpus, 1, cpusMost), .nodes = {}};
++            for (const auto & wkr : workers) {
++                if (holds(wkr) && wkr.roomCpusMost >= ask.cpus) {
++                    ask.nodes.push_back(wkr.node);
++                }
++            }
++            if (ask.nodes.empty()) {
++                continue;
++            }
++            pending.push_back(
++                {.token = ask.token,
++                 .id = 0,
++                 .system = draft.first->system,
++                 .featureKey = draft.first->featureKey,
++                 .memory = ask.memory,
++                 .cpus = ask.cpus,
++                 .wantedMs = nowMs});
++            open.push_back(std::move(ask));
++        }
++        for (auto & wkr : workers) {
++            for (auto & room : wkr.rooms) {
++                bool const idle = !room.closing && room.members == 0 && nowMs - room.idleSinceMs >= cfg.roomIdleMs;
++                // The worker still has a room that was to go back: the word did not arrive.
++                bool const stays = room.closing && nowMs - room.closeAskedMs >= closeAgainMs;
++                if (idle || stays) {
++                    room.closing = true;
++                    room.closeAskedMs = nowMs;
++                    close.push_back(room.id);
++                }
++            }
++        }
++        // A request without an answer stays: opened() gives it the id to close.
++        std::erase_if(pending, [&](const PendingRoom & ask) -> bool {
++            if (ask.id == 0 || nowMs - ask.wantedMs < cfg.roomIdleMs) {
++                return false;
++            }
++            close.push_back(ask.id);
++            return true;
++        });
++    }
++
++    // The resource manager gave the room `id` for the request `token`.
++    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): the request, then the answer.
++    void opened(uint64_t token, uint64_t id)
++    {
++        auto const has = [&](const Worker & wkr) -> bool {
++            return std::ranges::any_of(wkr.rooms, [&](const Room & room) -> bool { return room.id == id; });
++        };
++        if (std::ranges::any_of(workers, has)) {
++            // The room came before the answer.
++            std::erase_if(pending, [&](const PendingRoom & ask) -> bool { return ask.token == token; });
++            return;
++        }
++        for (auto & ask : pending) {
++            if (ask.token == token) {
++                ask.id = id;
++            }
++        }
++    }
++
++    // The resource manager gave no room for the request `token`.
++    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): what, then when.
++    void refused(uint64_t token, double nowMs)
++    {
++        std::erase_if(pending, [&](const PendingRoom & ask) -> bool { return ask.token == token; });
++        opensAfterMs = nowMs + cfg.openRestMs;
++    }
++
++    // The ids of the rooms that the scheduler waits for.
++    [[nodiscard]] auto asked() const -> std::vector<uint64_t>
++    {
++        std::vector<uint64_t> ids;
++        for (const auto & ask : pending) {
++            if (ask.id != 0) {
++                ids.push_back(ask.id);
++            }
++        }
++        return ids;
++    }
++
++    // `live` are the rooms that the resource manager has, as it said after
++    // `before` was read from asked(). A room of `before` that is not among
++    // them does not come.
++    void alive(const std::vector<uint64_t> & before, const std::vector<uint64_t> & live)
++    {
++        std::erase_if(pending, [&](const PendingRoom & ask) -> bool {
++            return std::ranges::contains(before, ask.id) && !std::ranges::contains(live, ask.id);
++        });
++    }
++
++    // Drvs wait for a room.
++    [[nodiscard]] auto waitsForRoom() const -> bool
++    {
++        return !roomWait.empty();
++    }
++
++    struct RoomStats
++    {
++        size_t rooms = 0;    // that the workers have
++        size_t asked = 0;    // that the scheduler waits for
++        uint64_t memory = 0; // of the rooms that the workers have
++        uint64_t held = 0;   // of that, by builds
++    };
++
++    [[nodiscard]] auto roomStats() const -> RoomStats
++    {
++        RoomStats stats{.asked = pending.size()};
++        for (const auto & wkr : workers) {
++            if (!wkr.up) {
++                continue;
++            }
++            for (const auto & room : wkr.rooms) {
++                stats.rooms++;
++                stats.memory += room.memory;
++                stats.held += room.held;
++            }
++        }
++        return stats;
++    }
++
+     // An assignment is named by the worker, the drv and the id it was
+     // placed with. A worker's word about one that is over changes nothing.
+     struct Lease
+@@ -997,6 +1380,7 @@ public:
+     void setDraining(WorkerId wid, bool draining)
+     {
+         workers.at(wid).draining = draining;
++        roomsChanged = true;
+         refreshFree(wid);
+     }
+ 
+@@ -1063,6 +1447,18 @@ public:
+     // Across systems, so the most urgent drv wins.
+     void dispatch(std::vector<Assign> & out)
+     {
++        if (roomsChanged) {
++            // A room may hold now what waited for one.
++            roomsChanged = false;
++            for (auto const drv : std::exchange(roomWait, {})) {
++                if (auto & slot = entries.at(drv); slot && slot->waitsRoom) {
++                    slot->waitsRoom = false;
++                    if (slot->worker == noWorker && !slot->followers.empty()) {
++                        enqueue(drv);
++                    }
++                }
++            }
++        }
+         Pass pass;
+         for (;;) {
+             std::string const * best = nullptr;
+@@ -1258,6 +1654,13 @@ private:
+     // only, so on overflow the table is simply dropped.
+     PathMap<std::pair<WorkerId, uint64_t>> lastBuilder;
+     uint64_t lastAssignId = 0;
++    std::vector<PendingRoom> pending;
++    // Drvs that no room holds. A stale id is harmless: waitsRoom is checked.
++    std::vector<DrvId> roomWait;
++    // A room got space, or a worker takes work again, since the last dispatch.
++    bool roomsChanged = false;
++    uint64_t lastToken = 0;
++    double opensAfterMs = 0;
+     Served served;
+     // An owner is a certificate name or token subject. A client without one
+     // stands for itself, under its own id.
+@@ -1308,6 +1711,12 @@ private:
+     void place(Entry & ent, WorkerId wid)
+     {
+         auto const delta = static_cast<int>(wid != noWorker) - static_cast<int>(ent.worker != noWorker);
++        if (ent.worker != wid) {
++            leave(ent);
++        }
++        if (wid != noWorker) {
++            ent.waitsRoom = false;
++        }
+         ent.worker = wid;
+         if (delta != 0) {
+             for (auto const client : ent.followers) {
+@@ -1316,6 +1725,80 @@ private:
+         }
+     }
+ 
++    [[nodiscard]] static auto roomOf(Worker & wkr, uint64_t id) -> Room *
++    {
++        auto const found = std::ranges::find_if(wkr.rooms, [&](const Room & room) -> bool { return room.id == id; });
++        return found == wkr.rooms.end() ? nullptr : &*found;
++    }
++
++    // A room that the worker says for the first time. The scheduler waits for it no more.
++    auto arrived(const Room & said) -> Room
++    {
++        std::erase_if(pending, [&](const PendingRoom & ask) -> bool { return ask.id == said.id; });
++        return {.id = said.id, .memory = said.memory, .cpus = said.cpus, .idleSinceMs = heardMs};
++    }
++
++    // The build of the entry holds its memory in a room of its worker `wid`.
++    void join(Entry & ent, WorkerId wid, uint64_t roomId)
++    {
++        ent.room = 0;
++        ent.roomHeld = 0;
++        if (auto * const room = roomOf(workers.at(wid), roomId)) {
++            ent.room = roomId;
++            ent.roomHeld = ent.need;
++            room->held += ent.need;
++            room->members++;
++        }
++    }
++
++    // Before the entry loses its worker.
++    void leave(Entry & ent)
++    {
++        if (ent.room != 0 && ent.worker != noWorker) {
++            if (auto * const room = roomOf(workers.at(ent.worker), ent.room)) {
++                room->held -= std::min(room->held, ent.roomHeld);
++                room->members -= std::min<uint32_t>(room->members, 1);
++                if (room->members == 0) {
++                    room->idleSinceMs = heardMs;
++                }
++                roomsChanged = true;
++            }
++        }
++        ent.room = 0;
++        ent.roomHeld = 0;
++        ent.cores = 0;
++    }
++
++    // The room of the worker for the build of the entry: the fullest one that
++    // holds it, so that the space of the others stays for larger builds.
++    [[nodiscard]] static auto roomFor(const Worker & wkr, const Entry & ent) -> const Room *
++    {
++        const Room * best = nullptr;
++        for (const auto & room : wkr.rooms) {
++            if (!room.closing && room.space() >= ent.need && (best == nullptr || room.space() < best->space())) {
++                best = &room;
++            }
++        }
++        return best;
++    }
++
++    // The worker can start the build of the entry now, as far as rooms go.
++    [[nodiscard]] auto fits(WorkerId wid, const Entry & ent) const -> bool
++    {
++        return !cfg.rooms || roomFor(workers.at(wid), ent) != nullptr;
++    }
++
++    // Some worker has a free slot for the entry.
++    [[nodiscard]] auto slotFor(const Entry & ent) const -> bool
++    {
++        for (WorkerId wid = 0; wid < workers.size(); wid++) {
++            if (workers.at(wid).takesWork() && freeOf(wid) > 0 && offers(workers.at(wid), ent)) {
++                return true;
++            }
++        }
++        return false;
++    }
++
+     // Entry is finished or abandoned: free the slot and its id for reuse.
+     // Frees the worker's slot if the lease is the drv's current assignment.
+     auto release(Lease lease) -> std::optional<DrvId>
+@@ -1473,6 +1956,15 @@ private:
+         }
+         auto const wid = pass.isStuck(*slot) ? std::nullopt : pick(*slot);
+         if (!wid) {
++            if (cfg.rooms && !pass.isStuck(*slot) && slotFor(*slot)) {
++                // Only a room is missing. The drv waits for one off the queue,
++                // so that a long line of such drvs does not cost each dispatch.
++                if (!slot->waitsRoom) {
++                    slot->waitsRoom = true;
++                    roomWait.push_back(drv);
++                }
++                return;
++            }
+             pass.skipped.push_back(drv);
+             // With givers, pick() can fail where the rest of the set would not.
+             if (slot->givers.empty() && !pass.isStuck(*slot)) {
+@@ -1483,9 +1975,20 @@ private:
+         place(*slot, *wid);
+         slot->assignId = ++lastAssignId;
+         slot->placedMs = heardMs;
++        slot->waitsRoom = false;
++        Assign asg{.drv = drv, .worker = *wid, .assignId = slot->assignId, .clients = slot->followers};
++        if (cfg.rooms) {
++            if (auto const * const room = roomFor(workers.at(*wid), *slot)) {
++                asg.room = room->id;
++                asg.memory = slot->need;
++                asg.cores = std::clamp<uint32_t>(slot->cpus, 1, std::max<uint32_t>(room->cpus, 1));
++                join(*slot, *wid, room->id);
++                slot->cores = asg.cores;
++            }
++        }
+         workers.at(*wid).running.push_back(drv);
+         refreshFree(*wid);
+-        out.push_back(Assign{.drv = drv, .worker = *wid, .assignId = slot->assignId, .clients = slot->followers});
++        out.push_back(std::move(asg));
+     }
+ 
+     [[nodiscard]] auto freeOf(WorkerId wid) const -> int32_t
+@@ -1503,6 +2006,7 @@ private:
+         if (workers.at(wid).restsUntilMs) {
+             workers.at(wid).restsUntilMs.reset();
+             resting_--;
++            roomsChanged = true;
+         }
+         refreshFree(wid);
+     }
+@@ -1523,14 +2027,20 @@ private:
+         return -(ent.cpHint + (cfg.faninWeight * extra) - (cfg.ageWeight * ent.enqMs));
+     }
+ 
+-    [[nodiscard]] static auto offers(const Worker & wkr, const Entry & ent) -> bool
++    [[nodiscard]] static auto offers(const Worker & wkr, std::string_view system, const std::vector<std::string> & features)
++        -> bool
+     {
+-        return std::ranges::find(wkr.systems, ent.system) != wkr.systems.end()
+-               && std::ranges::all_of(ent.features, [&](const std::string & feat) -> bool {
++        return std::ranges::any_of(wkr.systems, [&](const std::string & name) -> bool { return name == system; })
++               && std::ranges::all_of(features, [&](const std::string & feat) -> bool {
+                       return std::ranges::find(wkr.features, feat) != wkr.features.end();
+                   });
+     }
+ 
++    [[nodiscard]] static auto offers(const Worker & wkr, const Entry & ent) -> bool
++    {
++        return offers(wkr, ent.system, ent.features);
++    }
++
+     // Most free among workers offering system and features. O(1) without
+     // features, O(workers) with.
+     [[nodiscard]] auto emptiestFor(const Entry & ent) const -> std::optional<WorkerId>
+@@ -1540,12 +2050,12 @@ private:
+             return std::nullopt;
+         }
+         const auto & fidx = iter->second.free;
+-        if (ent.features.empty()) {
++        if (ent.features.empty() && !cfg.rooms) {
+             return fidx.emptiest();
+         }
+         std::optional<WorkerId> best;
+         for (WorkerId wid = 0; wid < workers.size(); wid++) {
+-            if (workers.at(wid).up && fidx.get(wid) > 0 && offers(workers.at(wid), ent)
++            if (workers.at(wid).up && fidx.get(wid) > 0 && offers(workers.at(wid), ent) && fits(wid, ent)
+                 && (!best || fidx.get(wid) > fidx.get(*best))) {
+                 best = wid;
+             }
+@@ -1573,14 +2083,14 @@ private:
+             }
+             others = true;
+             auto & best = gave(ent, wid) ? giver : fresh;
+-            if (freeOf(wid) > 0 && (!best || freeOf(wid) > freeOf(*best))) {
++            if (freeOf(wid) > 0 && fits(wid, ent) && (!best || freeOf(wid) > freeOf(*best))) {
+                 best = wid;
+             }
+         }
+         if (fresh || giver) {
+             return fresh ? fresh : giver;
+         }
+-        if (others || freeOf(latest) <= 0) {
++        if (others || freeOf(latest) <= 0 || !fits(latest, ent)) {
+             return std::nullopt;
+         }
+         return latest;
+@@ -1607,7 +2117,7 @@ private:
+             }
+             auto [wid, size] = iter->second;
+             if (wid >= workers.size() || gave(ent, wid) || !workers.at(wid).up || freeOf(wid) <= 0
+-                || !offers(workers.at(wid), ent)) {
++                || !offers(workers.at(wid), ent) || !fits(wid, ent)) {
+                 continue;
+             }
+             auto const cand = std::ranges::find_if(cands, [&](auto & cnd) -> bool { return cnd.first == wid; });
+diff --git a/tests/rooms-test.cc b/tests/rooms-test.cc
+new file mode 100644
+index 0000000..267ecd9
+--- /dev/null
++++ b/tests/rooms-test.cc
+@@ -0,0 +1,590 @@
++// Builds in rooms: the history that says what a build gets, the placement of
++// drvs in rooms and the requests for rooms, the dispatcher with a resource
++// manager, and the builder that tells its rooms. No gRPC.
++
++#include <cassert>
++#include <chrono>
++#include <cstdint>
++#include <exception>
++#include <filesystem>
++#include <fstream>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include <unistd.h>
++
++#include "build-history.hh"
++#include "builder.hh"
++#include "dispatcher.hh"
++#include "metrics.hh"
++#include "nix_remote.pb.h"
++#include "scheduler.hh"
++
++// NOLINTBEGIN(*-magic-numbers, *-avoid-unchecked-container-access, bugprone-unchecked-optional-access, readability-identifier-length): test vectors, asserted sizes.
++namespace {
++
++using nixgrpc::BuildHistory;
++using nixgrpc::Builder;
++using nixgrpc::Dispatcher;
++using namespace nixgrpc::sched;
++
++constexpr uint64_t mib = uint64_t{1} << 20U;
++constexpr uint64_t gib = uint64_t{1} << 30U;
++
++auto scratch(const std::string & name) -> std::filesystem::path
++{
++    auto dir = std::filesystem::temp_directory_path() / ("rooms-test-" + std::to_string(::getpid()) + "-" + name);
++    std::filesystem::remove_all(dir);
++    std::filesystem::create_directories(dir);
++    return dir;
++}
++
++// ------------------------------------------------------------------ history
++
++void testBuildName()
++{
++    assert(nixgrpc::buildName("x86_64-linux", "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-hello-2.12.1.drv") == "x86_64-linux:hello");
++    assert(nixgrpc::buildName("x86_64-linux", "0123456789abcdfghijklmnpqrsvwxyz-gcc-wrapper-13.2.0.drv") == "x86_64-linux:gcc-wrapper");
++    assert(nixgrpc::buildName("aarch64-linux", "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-source.drv") == "aarch64-linux:source");
++    assert(nixgrpc::buildName("x", "a.drv") == "x:a");
++}
++
++void testLadder()
++{
++    assert(BuildHistory::fitting(1, 0) == 256 * mib);
++    assert(BuildHistory::fitting(300 * mib, 0) == 512 * mib);
++    assert(BuildHistory::fitting(gib, 0) == gib);
++    assert(BuildHistory::fitting(40 * gib, 48 * gib) == 48 * gib);
++    assert(BuildHistory::above(gib, 0) == 2 * gib);
++    assert(BuildHistory::above(32 * gib, 48 * gib) == 48 * gib);
++    assert(!BuildHistory::above(48 * gib, 48 * gib));
++    assert(BuildHistory::last(48 * gib, 1, 48 * gib));
++    assert(!BuildHistory::last(48 * gib, 2, 48 * gib));
++    assert(!BuildHistory::last(32 * gib, 1, 48 * gib));
++}
++
++void testAnUnknownBuildGetsTheDefault()
++{
++    BuildHistory history({.unknownMemory = 2 * gib, .unknownCpus = 8, .file = {}});
++    auto const wants = history.wants("x:a", 0, 0);
++    assert(wants.memory == 2 * gib && wants.cpus == 8);
++    // No more than one room can have.
++    auto const capped = history.wants("x:a", gib, 4);
++    assert(capped.memory == gib && capped.cpus == 4);
++}
++
++void testABuildOverItsMemoryGetsTheNextStep()
++{
++    BuildHistory history({.unknownMemory = 2 * gib, .unknownCpus = 8, .file = {}});
++    history.exceeded("x:a", 2 * gib, 8, 64 * gib);
++    assert(history.wants("x:a", 64 * gib, 32).memory == 4 * gib);
++    assert(history.wants("x:a", 64 * gib, 32).cpus == 8);
++    // At the most memory, half the CPUs.
++    history.exceeded("x:a", 64 * gib, 8, 64 * gib);
++    auto const wants = history.wants("x:a", 64 * gib, 32);
++    assert(wants.memory == 64 * gib && wants.cpus == 4);
++    // A larger room holds it with all its CPUs again.
++    assert(history.wants("x:a", 128 * gib, 32).cpus == 8);
++}
++
++void testABuildThatEndedWellSaysWhatTheNextOneGets()
++{
++    BuildHistory history({.unknownMemory = 2 * gib, .unknownCpus = 8, .file = {}});
++    // Little work: one CPU.
++    history.took("x:small", {.memory = 2 * gib, .cpus = 8, .peak = 300 * mib, .cpuSeconds = 2, .seconds = 3}, 64 * gib);
++    auto const small = history.wants("x:small", 64 * gib, 32);
++    assert(small.memory == 512 * mib && small.cpus == 1);
++    // All CPUs busy: twice as many, but no more than a room has.
++    history.took("x:busy", {.memory = 2 * gib, .cpus = 8, .peak = gib, .cpuSeconds = 800, .seconds = 100}, 64 * gib);
++    assert(history.wants("x:busy", 64 * gib, 32).cpus == 16);
++    assert(history.wants("x:busy", 64 * gib, 12).cpus == 12);
++    // Some CPUs idle: what it used.
++    history.took("x:idle", {.memory = 2 * gib, .cpus = 8, .peak = gib, .cpuSeconds = 200, .seconds = 100}, 64 * gib);
++    assert(history.wants("x:idle", 64 * gib, 32).cpus == 3);
++}
++
++void testOneSmallBuildDoesNotLowerTheNeed()
++{
++    BuildHistory history({.unknownMemory = 2 * gib, .unknownCpus = 8, .file = {}});
++    history.exceeded("x:a", 2 * gib, 8, 64 * gib);
++    for (int run = 0; run < 4; run++) {
++        history.took("x:a", {.memory = 4 * gib, .cpus = 8, .peak = 300 * mib, .cpuSeconds = 2, .seconds = 3}, 64 * gib);
++        assert(history.wants("x:a", 64 * gib, 32).memory == 4 * gib);
++    }
++    history.took("x:a", {.memory = 4 * gib, .cpus = 8, .peak = 300 * mib, .cpuSeconds = 2, .seconds = 3}, 64 * gib);
++    assert(history.wants("x:a", 64 * gib, 32).memory == 512 * mib);
++}
++
++void testTheHistoryOutlivesARestart()
++{
++    auto const file = scratch("history") / "history.json";
++    {
++        BuildHistory history({.unknownMemory = 2 * gib, .unknownCpus = 8, .file = file});
++        assert(!history.dump());
++        history.exceeded("x:a", 2 * gib, 8, 64 * gib);
++        auto const text = history.dump();
++        assert(text);
++        BuildHistory::write(file, *text);
++        assert(!history.dump());
++    }
++    BuildHistory const history({.unknownMemory = 2 * gib, .unknownCpus = 8, .file = file});
++    assert(history.size() == 1 && history.wants("x:a", 64 * gib, 32).memory == 4 * gib);
++}
++
++// ---------------------------------------------------------------- placement
++
++auto hello(Core & shard, std::string_view addr, std::string_view node, uint64_t memoryMost, uint32_t cpusMost, std::vector<Room> rooms = {}) -> WorkerId
++{
++    std::vector<Core::Superseded> ignored;
++    return shard.hello(
++        {.addr = addr,
++         .systems = {"x"},
++         .features = {},
++         .maxJobs = 8,
++         .running = {},
++         .node = node,
++         .roomMemoryMost = memoryMost,
++         .roomCpusMost = cpusMost,
++         .rooms = std::move(rooms),
++         .members = {}},
++        ignored);
++}
++
++void want(Core & shard, std::string_view drv, uint64_t need, uint32_t cpus)
++{
++    shard.want(1, {.drvPath = drv, .inputs = {}, .system = "x", .features = {}, .cpHintMs = 0, .need = need, .cpus = cpus}, 0);
++}
++
++auto lease(const Core & shard, WorkerId wid, std::string_view path) -> Core::Lease
++{
++    auto const drv = shard.findDrv(path);
++    return {.worker = wid, .drvPath = path, .assignId = drv ? shard.entry(*drv)->assignId : 0};
++}
++
++void testADrvWaitsForARoomAndGoesToIt()
++{
++    Core shard(Config{.rooms = true});
++    std::vector<Assign> out;
++    auto const w0 = hello(shard, "w0", "node0", 16 * gib, 8);
++    want(shard, "a.drv", 2 * gib, 4);
++    shard.dispatch(out);
++    assert(out.empty() && shard.waitsForRoom());
++
++    std::vector<OpenRoom> open;
++    std::vector<uint64_t> close;
++    shard.plan(0, open, close);
++    assert(open.size() == 1 && close.empty());
++    assert(open[0].memory == 2 * gib && open[0].cpus == 4 && open[0].nodes == std::vector<std::string>{"node0"});
++    shard.opened(open[0].token, 77);
++    assert(shard.asked() == std::vector<uint64_t>{77});
++
++    // The scheduler waits for that room and asks for no other one.
++    std::vector<OpenRoom> again;
++    shard.plan(1000, again, close);
++    assert(again.empty() && close.empty());
++
++    shard.rooms(w0, {{.id = 77, .memory = 2 * gib, .cpus = 4}}, 2000);
++    assert(shard.asked().empty());
++    shard.dispatch(out);
++    assert(out.size() == 1 && out[0].worker == w0);
++    assert(out[0].room == 77 && out[0].memory == 2 * gib && out[0].cores == 4);
++    assert(!shard.waitsForRoom());
++    assert(shard.roomStats().rooms == 1 && shard.roomStats().held == 2 * gib);
++}
++
++void testSmallDrvsShareARoomAndALargeOneHasItsOwn()
++{
++    Core shard(Config{.rooms = true, .sharedMemory = 4 * gib});
++    std::vector<Assign> out;
++    hello(shard, "w0", "node0", 64 * gib, 32);
++    for (const auto * drv : {"s0.drv", "s1.drv", "s2.drv", "s3.drv", "s4.drv"}) {
++        want(shard, drv, gib, 1);
++    }
++    want(shard, "big.drv", 16 * gib, 8);
++    shard.dispatch(out);
++    assert(out.empty());
++
++    std::vector<OpenRoom> open;
++    std::vector<uint64_t> close;
++    shard.plan(0, open, close);
++    assert(open.size() == 3);
++    assert(open[0].memory == 4 * gib && open[0].cpus == 4);
++    assert(open[1].memory == gib && open[1].cpus == 1);
++    assert(open[2].memory == 16 * gib && open[2].cpus == 8);
++}
++
++void testARoomIsForANodeThatHoldsIt()
++{
++    Core shard(Config{.rooms = true});
++    std::vector<Assign> out;
++    hello(shard, "w0", "small", 4 * gib, 6);
++    hello(shard, "w1", "large", 64 * gib, 32);
++    want(shard, "a.drv", 8 * gib, 16);
++    shard.dispatch(out);
++    std::vector<OpenRoom> open;
++    std::vector<uint64_t> close;
++    shard.plan(0, open, close);
++    assert(open.size() == 1 && open[0].nodes == std::vector<std::string>{"large"});
++    assert(open[0].memory == 8 * gib && open[0].cpus == 16);
++}
++
++void testARoomWithoutABuildGoesBack()
++{
++    Core shard(Config{.rooms = true});
++    std::vector<Assign> out;
++    auto const w0 = hello(shard, "w0", "node0", 16 * gib, 8, {{.id = 5, .memory = 4 * gib, .cpus = 4}});
++    want(shard, "a.drv", gib, 1);
++    shard.dispatch(out);
++    assert(out.size() == 1 && out[0].room == 5);
++
++    std::vector<OpenRoom> open;
++    std::vector<uint64_t> close;
++    shard.plan(100'000, open, close);
++    assert(close.empty());
++    shard.done(lease(shard, w0, "a.drv"), {});
++    shard.plan(129'000, open, close);
++    assert(close.empty());
++    shard.plan(131'000, open, close);
++    assert(close == std::vector<uint64_t>{5} && open.empty());
++
++    // A room that goes back takes no build.
++    want(shard, "b.drv", gib, 1);
++    shard.dispatch(out);
++    assert(out.size() == 1 && shard.waitsForRoom());
++    shard.rooms(w0, {}, 132'000);
++    assert(shard.roomStats().rooms == 0);
++}
++
++void testABuildThatGetsMoreMemoryHoldsMore()
++{
++    Core shard(Config{.rooms = true});
++    std::vector<Assign> out;
++    auto const w0 = hello(shard, "w0", "node0", 16 * gib, 8, {{.id = 1, .memory = 2 * gib, .cpus = 2}});
++    want(shard, "a.drv", gib, 2);
++    shard.dispatch(out);
++    assert(out.size() == 1 && out[0].memory == gib);
++    assert(shard.roomStats().held == gib);
++
++    shard.needs(*shard.findDrv("a.drv"), 2 * gib, 2);
++    assert(shard.giveBack(lease(shard, w0, "a.drv"), GaveBack::worker));
++    assert(shard.roomStats().held == 0);
++    shard.dispatch(out);
++    assert(out.size() == 2 && out[1].room == 1 && out[1].memory == 2 * gib);
++    assert(shard.roomStats().held == 2 * gib);
++
++    // The room is full.
++    want(shard, "b.drv", gib, 1);
++    shard.dispatch(out);
++    assert(out.size() == 2 && shard.waitsForRoom());
++}
++
++void testAWorkerSaysAgainWhatItsRoomsHold()
++{
++    Core shard(Config{.rooms = true});
++    std::vector<Assign> out;
++    std::vector<Core::Superseded> ignored;
++    shard.hello(
++        {.addr = "w0",
++         .systems = {"x"},
++         .features = {},
++         .maxJobs = 8,
++         .running = {{"a.drv", 7}},
++         .node = "node0",
++         .roomMemoryMost = 8 * gib,
++         .roomCpusMost = 8,
++         .rooms = {{.id = 3, .memory = 4 * gib, .cpus = 4}},
++         .members = {{.drvPath = "a.drv", .room = 3, .memory = 3 * gib}}},
++        ignored);
++    assert(shard.roomStats().held == 3 * gib);
++    want(shard, "b.drv", 2 * gib, 1);
++    shard.dispatch(out);
++    assert(out.empty() && shard.waitsForRoom());
++    want(shard, "c.drv", gib, 1);
++    shard.dispatch(out);
++    assert(out.size() == 1 && out[0].room == 3);
++}
++
++void testARoomThatDoesNotComeIsAskedForAgain()
++{
++    Core shard(Config{.rooms = true});
++    std::vector<Assign> out;
++    hello(shard, "w0", "node0", 16 * gib, 8);
++    want(shard, "a.drv", gib, 1);
++    shard.dispatch(out);
++    std::vector<OpenRoom> open;
++    std::vector<uint64_t> close;
++    shard.plan(0, open, close);
++    assert(open.size() == 1);
++    shard.opened(open[0].token, 9);
++
++    // The resource manager has no such room.
++    shard.alive({9}, {});
++    assert(shard.asked().empty());
++    shard.plan(1000, open, close);
++    assert(open.size() == 2);
++
++    // After a refusal the scheduler waits before it asks again.
++    shard.refused(open[1].token, 1000);
++    shard.plan(5000, open, close);
++    assert(open.size() == 2);
++    shard.plan(11'000, open, close);
++    assert(open.size() == 3 && close.empty());
++}
++
++void testWithoutRoomsASlotIsEnough()
++{
++    Core shard;
++    std::vector<Assign> out;
++    std::vector<Core::Superseded> ignored;
++    auto const w0 =
++        shard.hello({.addr = "w0", .systems = {"x"}, .features = {}, .maxJobs = 2, .running = {}}, ignored);
++    shard.want(1, {.drvPath = "a.drv", .inputs = {}, .system = "x", .features = {}, .cpHintMs = 0}, 0);
++    shard.dispatch(out);
++    assert(out.size() == 1 && out[0].worker == w0 && out[0].room == 0 && !shard.waitsForRoom());
++}
++
++// --------------------------------------------------------------- dispatcher
++
++struct Farm
++{
++    nixgrpc::Metrics metrics{""};
++    double nowMs = 0;
++    std::vector<OpenRoom> asked;
++    std::vector<uint64_t> closed;
++    uint64_t nextRoom = 100;
++    Dispatcher disp{
++        Dispatcher::Config{
++            .defaultSystem = "x",
++            .present = {},
++            .lookupThreads = 0,
++            .nowMs = [this] -> double { return nowMs; },
++            .rooms =
++                Dispatcher::Config::Rooms{
++                    .open = [this](const OpenRoom & ask) -> std::optional<uint64_t> {
++                        asked.push_back(ask);
++                        return nextRoom++;
++                    },
++                    .close = [this](uint64_t room) -> void { closed.push_back(room); },
++                    .live = [] -> std::optional<std::vector<uint64_t>> { return std::nullopt; }},
++            .placement = {},
++            .history = {.unknownMemory = gib, .unknownCpus = 2, .file = {}}},
++        metrics};
++    Dispatcher::ClientPtr client =
++        disp.connectClient([](const nix::remote::SchedMsg &) -> bool { return true; }, {});
++
++    void want(const std::string & drv)
++    {
++        nix::remote::ClientMsgs msgs;
++        auto * wnt = msgs.add_msgs()->mutable_want();
++        wnt->set_drv_path(drv);
++        wnt->set_system("x");
++        disp.clientMsgs(client, msgs);
++    }
++};
++
++struct Session
++{
++    std::vector<nix::remote::Expect> expected;
++    Dispatcher::Worker conn{
++        .send = [this](const nix::remote::SchedCmd & cmd) -> bool {
++            if (cmd.has_expect()) {
++                expected.push_back(cmd.expect());
++            }
++            return true;
++        },
++        .abort = {},
++        .id = {}};
++
++    void hello(Farm & farm)
++    {
++        nix::remote::WorkerMsgs msgs;
++        auto * hel = msgs.add_msgs()->mutable_hello();
++        hel->set_addr("w:1");
++        hel->add_systems("x");
++        hel->set_max_jobs(8);
++        hel->set_node("node1");
++        hel->set_room_memory_most(8 * gib);
++        hel->set_room_cpus_most(8);
++        farm.disp.workerMsgs(conn, msgs);
++    }
++
++    void rooms(Farm & farm, const std::vector<Room> & now)
++    {
++        nix::remote::WorkerMsgs msgs;
++        auto * said = msgs.add_msgs()->mutable_rooms();
++        for (const auto & room : now) {
++            auto * one = said->add_rooms();
++            one->set_id(room.id);
++            one->set_memory(room.memory);
++            one->set_cpus(room.cpus);
++        }
++        farm.disp.workerMsgs(conn, msgs);
++    }
++
++    static auto done(const nix::remote::Expect & exp) -> nix::remote::WorkerMsgs
++    {
++        nix::remote::WorkerMsgs msgs;
++        auto * said = msgs.add_msgs()->mutable_done();
++        said->set_drv_path(exp.drv_path());
++        said->set_assign_id(exp.assign_id());
++        return msgs;
++    }
++};
++
++void testABuildGetsARoomAndMoreMemoryWhenItTakesTooMuch()
++{
++    const std::string first = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-big-1.0.drv";
++    const std::string second = "/nix/store/1123456789abcdfghijklmnpqrsvwxyz-big-1.1.drv";
++    Farm farm;
++    Session worker;
++    worker.hello(farm);
++
++    // No room holds the build: the resource manager is asked for one.
++    farm.want(first);
++    assert(worker.expected.empty());
++    farm.disp.roomsRound();
++    assert(farm.asked.size() == 1);
++    assert(farm.asked[0].memory == gib && farm.asked[0].cpus == 2);
++    assert(farm.asked[0].nodes == std::vector<std::string>{"node1"});
++    worker.rooms(farm, {{.id = 100, .memory = gib, .cpus = 2}});
++    assert(worker.expected.size() == 1);
++    assert(worker.expected[0].room() == 100 && worker.expected[0].memory() == gib);
++    assert(worker.expected[0].cores() == 2 && !worker.expected[0].last());
++
++    // The build took more than it had: the next one gets twice as much, in another room.
++    auto gaveBack = worker.done(worker.expected[0]);
++    gaveBack.mutable_msgs(0)->mutable_done()->set_outcome(nix::remote::Done::GIVEN_BACK);
++    gaveBack.mutable_msgs(0)->mutable_done()->set_reason(nix::remote::Done::OUT_OF_MEMORY);
++    farm.disp.workerMsgs(worker.conn, gaveBack);
++    assert(worker.expected.size() == 1);
++    farm.disp.roomsRound();
++    assert(farm.asked.size() == 2 && farm.asked[1].memory == 2 * gib);
++    worker.rooms(farm, {{.id = 100, .memory = gib, .cpus = 2}, {.id = 101, .memory = 2 * gib, .cpus = 2}});
++    assert(worker.expected.size() == 2);
++    assert(worker.expected[1].room() == 101 && worker.expected[1].memory() == 2 * gib);
++
++    // It ended well with little work: the next build of the name starts with
++    // that memory and one CPU.
++    auto built = worker.done(worker.expected[1]);
++    built.mutable_msgs(0)->mutable_done()->set_outcome(nix::remote::Done::BUILT);
++    built.mutable_msgs(0)->mutable_done()->set_memory_peak(1536 * mib);
++    built.mutable_msgs(0)->mutable_done()->set_cpu_seconds(1);
++    built.mutable_msgs(0)->mutable_done()->set_seconds(2);
++    farm.disp.workerMsgs(worker.conn, built);
++    farm.want(second);
++    assert(worker.expected.size() == 3);
++    assert(worker.expected[2].room() == 101 && worker.expected[2].memory() == 2 * gib);
++    assert(worker.expected[2].cores() == 1);
++
++    // The room that no build uses goes back.
++    assert(farm.closed.empty());
++    farm.nowMs = 31'000;
++    farm.disp.roomsRound();
++    assert(farm.closed == std::vector<uint64_t>{100});
++    farm.disp.workerGone(worker.conn);
++}
++
++// ------------------------------------------------------------------ builder
++
++void touch(const std::filesystem::path & file, const std::string & text)
++{
++    std::ofstream out(file);
++    out << text;
++}
++
++void testABuilderTellsItsRooms()
++{
++    auto const dir = scratch("rooms");
++    std::filesystem::create_directories(dir / "12");
++    touch(dir / "12" / "size", std::to_string(gib) + " 2\n");
++    touch(dir / "12" / "socket", "");
++    // A room that does not listen yet.
++    std::filesystem::create_directories(dir / "14");
++    touch(dir / "14" / "size", std::to_string(gib) + " 2\n");
++
++    nixgrpc::Metrics metrics{""};
++    Builder builder(
++        {.advertise = "w:0",
++         .systems = {"x"},
++         .features = {},
++         .maxJobs = 1,
++         .node = "node0",
++         .rooms = dir.string(),
++         .roomMemoryMost = 4 * gib,
++         .roomCpusMost = 4},
++        metrics);
++    std::vector<nix::remote::WorkerMsg> sent;
++    builder.setSend([&](const nix::remote::WorkerMsg & msg) -> bool {
++        sent.push_back(msg);
++        return true;
++    });
++    builder.greet();
++    assert(sent.size() == 1 && sent[0].has_hello());
++    assert(sent[0].hello().node() == "node0" && sent[0].hello().room_memory_most() == 4 * gib);
++    assert(sent[0].hello().room_cpus_most() == 4 && sent[0].hello().rooms_size() == 1);
++    assert(sent[0].hello().rooms(0).id() == 12 && sent[0].hello().rooms(0).memory() == gib);
++    assert(sent[0].hello().rooms(0).cpus() == 2);
++
++    // Only a change is news.
++    builder.tick();
++    assert(sent.size() == 1);
++    touch(dir / "14" / "socket", "");
++    builder.tick();
++    assert(sent.size() == 2 && sent[1].has_rooms() && sent[1].rooms().rooms_size() == 2);
++    std::filesystem::remove_all(dir / "12");
++    std::filesystem::remove_all(dir / "14");
++    builder.tick();
++    assert(sent.size() == 3 && sent[2].has_rooms() && sent[2].rooms().rooms_size() == 0);
++
++    // The room of a build comes with its assignment, and what it took goes back.
++    nix::remote::Expect exp;
++    exp.set_drv_path("a.drv");
++    exp.set_assign_id(1);
++    exp.set_room(12);
++    exp.set_memory(gib);
++    exp.set_cores(2);
++    exp.set_last(true);
++    builder.onExpect(exp);
++    auto const adm = builder.admit("a.drv");
++    assert(adm && adm->room == 12 && adm->memory == gib && adm->cores == 2 && adm->last);
++    builder.finished(
++        "a.drv",
++        nix::remote::Done::BUILT,
++        {},
++        "",
++        nix::remote::Done::REASON_UNSPECIFIED,
++        {.memoryPeak = 5, .cpuSeconds = 1.5, .seconds = 2});
++    assert(sent.back().has_done() && sent.back().done().memory_peak() == 5);
++    assert(sent.back().done().cpu_seconds() == 1.5 && sent.back().done().seconds() == 2);
++    std::filesystem::remove_all(dir);
++}
++
++} // namespace
++// NOLINTEND(*-magic-numbers, *-avoid-unchecked-container-access, bugprone-unchecked-optional-access, readability-identifier-length)
++
++auto main() -> int
++try {
++    testBuildName();
++    testLadder();
++    testAnUnknownBuildGetsTheDefault();
++    testABuildOverItsMemoryGetsTheNextStep();
++    testABuildThatEndedWellSaysWhatTheNextOneGets();
++    testOneSmallBuildDoesNotLowerTheNeed();
++    testTheHistoryOutlivesARestart();
++    testADrvWaitsForARoomAndGoesToIt();
++    testSmallDrvsShareARoomAndALargeOneHasItsOwn();
++    testARoomIsForANodeThatHoldsIt();
++    testARoomWithoutABuildGoesBack();
++    testABuildThatGetsMoreMemoryHoldsMore();
++    testAWorkerSaysAgainWhatItsRoomsHold();
++    testARoomThatDoesNotComeIsAskedForAgain();
++    testWithoutRoomsASlotIsEnough();
++    testABuildGetsARoomAndMoreMemoryWhenItTakesTooMuch();
++    testABuilderTellsItsRooms();
++    return 0;
++} catch (std::exception &) {
++    return 1;
++}

@@ -361,6 +361,26 @@ let
       storage.enable = true;
     };
   };
+  nixFarmBuilderWithRooms = nixFarmOn "builder" {
+    system.nixBuilds = nixFarmBuilderLimits // {
+      roomMemoryMostMib = 2048;
+      roomCpusMost = 4;
+    };
+    services.cluster-nix-farm.builder.enable = true;
+  };
+  nixFarmRoomManager = {
+    open = "/run/rooms/open";
+    close = "/run/rooms/close";
+    list = "/run/rooms/list";
+    forget = "/run/rooms/forget";
+  };
+  nixFarmSchedulerWithRooms = nixFarmOn "control" {
+    system.nixBuilds.roomManager = nixFarmRoomManager;
+    services.cluster-nix-farm = {
+      scheduler.enable = true;
+      cache.signKeyFile = "/run/secrets/nix-farm-sign-key";
+    };
+  };
   nixFarmBuilderWithoutLimits = nixFarmOn "builder" {
     services.cluster-nix-farm.builder.enable = true;
   };
@@ -448,11 +468,12 @@ let
       };
     };
   };
-  slurm =
+  slurmOn =
+    name:
     (inputs.nixpkgs.lib.nixosSystem {
       inherit system;
       specialArgs = {
-        host = slurmInventory.hosts.controller;
+        host = slurmInventory.hosts.${name};
         cluster = slurmInventory;
       };
       modules = [
@@ -466,7 +487,10 @@ let
           };
         }
       ];
-    }).config.services.slurm;
+    }).config;
+  slurmController = slurmOn "controller";
+  slurmNode = slurmOn "hybrid";
+  inherit (slurmController.services) slurm;
 
   checks = {
     intel-host-loads-intel-microcode =
@@ -827,8 +851,20 @@ let
       && nixBuilds.nix.daemonCPUSchedPolicy == "other";
     nix-builds-share-the-logical-cpus-between-the-jobs =
       nixBuilds.nix.settings.max-jobs == 4 && nixBuilds.nix.settings.cores == 5;
-    nix-builds-give-a-lone-build-one-cpu-for-each-gib-of-their-memory =
-      nixBuilds.system.nixBuilds.maxCores == 16;
+    nix-builds-keep-the-rooms-of-the-host-for-the-group-of-their-sockets =
+      lib.elem "d /run/nix-builds/rooms 0750 root root -" nixBuilds.systemd.tmpfiles.rules
+      && nixBuilds.system.nixBuilds.rooms == "/run/nix-builds/rooms"
+      && nixBuilds.system.nixBuilds.roomMemoryMostMib == null
+      && nixBuilds.system.nixBuilds.roomManager == null;
+    slurm-gives-the-nix-farm-rooms-in-a-partition-of-root =
+      lib.elem "nix-builds Nodes=hybrid Default=NO MaxTime=INFINITE Hidden=YES AllowGroups=root State=UP" slurm.partitionName
+      && lib.hasInfix "Epilog=/run/current-system/sw/bin/nix-builds-slurm-epilog" slurm.extraConfig
+      && slurmController.system.nixBuilds.roomManager != null
+      && slurmController.system.nixBuilds.roomMemoryMostMib == null
+      && slurmNode.system.nixBuilds.roomManager == null
+      # (40960 - 64) * 64 / 65
+      && slurmNode.system.nixBuilds.roomMemoryMostMib == 40266
+      && slurmNode.system.nixBuilds.roomCpusMost == 16;
     nix-farm-scheduler-keeps-the-queue-and-runs-no-builds =
       let
         daemon = nixFarmScheduler.services.nix-grpc-daemon;
@@ -850,33 +886,52 @@ let
       daemon.roles == [ "builder" ]
       && daemon.scheduler == "control:50052"
       && daemon.maxJobs == 3
-      &&
-        daemon.extraFlags == [
-          "--max-cores"
-          "2"
-          "--build-socket"
-          "256M=/run/nix-builds/sockets/256"
-          "--build-socket"
-          "512M=/run/nix-builds/sockets/512"
-          "--build-socket"
-          "1024M=/run/nix-builds/sockets/1024"
-          "--build-socket"
-          "2048M=/run/nix-builds/sockets/2048"
-          "--build-results"
-          "/run/nix-builds/results"
-          "--build-memory"
-          "1024M"
-          "--build-memory-total"
-          "4096M"
-          "--build-history"
-          "/var/cache/nix-grpc-daemon/build-memory.json"
-        ]
-      && nixFarmBuilder.systemd.sockets.nix-build-2048.socketConfig.SocketGroup == "nix-farm"
-      && nixFarmBuilder.systemd.services."nix-build-256@".serviceConfig.MemoryMax == "256M"
+      && daemon.extraFlags == [ ]
+      && lib.elem "d /run/nix-builds/rooms 0750 root nix-farm -" nixFarmBuilder.systemd.tmpfiles.rules
       && daemon.minFree == "20G"
       && unit.Slice == "builds.slice"
       && !nixFarmBuilder.services.niks3.enable
       && hasFailure "needs system.nixBuilds" nixFarmBuilderWithoutLimits;
+    nix-farm-builder-with-rooms-runs-its-builds-in-them =
+      let
+        daemon = nixFarmBuilderWithRooms.services.nix-grpc-daemon;
+      in
+      daemon.maxJobs == 63
+      &&
+        daemon.extraFlags == [
+          "--build-rooms"
+          "/run/nix-builds/rooms"
+          "--build-results"
+          "/run/nix-builds/results"
+          "--room-memory-most"
+          "2048M"
+          "--room-cpus-most"
+          "4"
+        ];
+    nix-farm-scheduler-with-a-room-manager-asks-it-for-rooms =
+      let
+        daemon = nixFarmSchedulerWithRooms.services.nix-grpc-daemon;
+        unit = nixFarmSchedulerWithRooms.systemd.services.nix-grpc-daemon.serviceConfig;
+        socket = nixFarmSchedulerWithRooms.systemd.sockets.nix-farm-rooms.socketConfig;
+      in
+      daemon.extraFlags == [
+        "--rooms"
+        "/run/nix-farm-rooms/control"
+        "--build-history"
+        "/var/lib/nix-grpc-daemon/build-history.json"
+        "--build-memory-unknown"
+        "2048M"
+        "--build-cpus-unknown"
+        "8"
+        "--room-memory-shared"
+        "8192M"
+      ]
+      && unit.StateDirectory == "nix-grpc-daemon"
+      && lib.elem "+/run/rooms/forget" (lib.toList unit.ExecStartPre)
+      && socket.ListenStream == "/run/nix-farm-rooms/control"
+      && socket.SocketGroup == "nix-farm"
+      && !(nixFarmScheduler.systemd.sockets ? nix-farm-rooms)
+      && nixFarmScheduler.services.nix-grpc-daemon.extraFlags == [ ];
     nix-farm-member-uses-its-own-balancer-and-its-own-storage-node =
       let
         farm = nixFarmBuilder.services.cluster-nix-farm;

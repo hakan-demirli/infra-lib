@@ -1,8 +1,8 @@
 diff --git a/src/daemon/main.cc b/src/daemon/main.cc
-index a835bdf..b7b630c 100644
+index f22f61e..d4fce73 100644
 --- a/src/daemon/main.cc
 +++ b/src/daemon/main.cc
-@@ -792,14 +792,27 @@ public:
+@@ -788,14 +788,27 @@ public:
              auto const local = localStore.queryValidPaths(inputs);
              counted.fetched = inputs.size() - local.size();
              auto const before = std::chrono::steady_clock::now();

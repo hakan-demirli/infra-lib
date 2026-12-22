@@ -34,6 +34,39 @@ let
 
   group = "nix-farm";
   runtime = "/run/nix-farm";
+
+  # With a room manager, a build runs in a room: a share of a builder that the
+  # resource manager of the cluster gave for it.
+  roomManager = config.system.nixBuilds.roomManager;
+  roomsSocket = "/run/nix-farm-rooms/control";
+  daemonState = "/var/lib/nix-grpc-daemon";
+  # The scheduler counts no more builds for one builder.
+  mostBuilds = 63;
+  builderRooms = config.system.nixBuilds.roomMemoryMostMib != null;
+
+  # One request of the scheduler for the room manager: a line there, lines
+  # back, and `ok` as the last one when the room manager did it.
+  askRooms = pkgs.writeShellApplication {
+    name = "nix-farm-rooms";
+    text = ''
+      read -r request first second third
+      case $request in
+        open)
+          [[ $first =~ ^[0-9]{1,9}$ && $second =~ ^[0-9]{1,4}$ && $third =~ ^[A-Za-z0-9._,-]{1,4096}$ ]] || exit 64
+          ${roomManager.open} "$first" "$second" "$third"
+          ;;
+        close)
+          [[ $first =~ ^[0-9]{1,18}$ ]] || exit 64
+          ${roomManager.close} "$first"
+          ;;
+        list)
+          ${roomManager.list}
+          ;;
+        *) exit 64 ;;
+      esac
+      echo ok
+    '';
+  };
   bucket = "nix-cache";
   loopback = "127.0.0.1";
   storageState = "/var/lib/garage";
@@ -443,6 +476,37 @@ in
       };
     };
 
+    unknownBuild = {
+      memoryMib = mkOption {
+        type = types.ints.positive;
+        default = 2048;
+        description = ''
+          Memory of the build of a name that the farm did not build before,
+          when builds run in rooms. A build that takes more starts again
+          with twice as much, and the scheduler keeps what the builds of
+          each name needed.
+        '';
+      };
+      cpus = mkOption {
+        type = types.ints.positive;
+        default = 8;
+        description = ''
+          CPUs of the build of a name that the farm did not build before,
+          when builds run in rooms. The next build of the name gets the
+          CPUs that this one used, and twice as many when it used all.
+        '';
+      };
+    };
+
+    sharedRoomMemoryMib = mkOption {
+      type = types.ints.positive;
+      default = 8192;
+      description = ''
+        The most memory of a room that the scheduler asks for more than
+        one build. A build that needs more gets a room of its own.
+      '';
+    };
+
     rescheduleRetries = mkOption {
       type = types.ints.positive;
       default = 40;
@@ -743,6 +807,12 @@ in
           directory = storageKeyState;
           inherit (config.services.niks3) user group;
           mode = "0750";
+        }
+        ++ lib.optional (cfg.scheduler.enable && roomManager != null) {
+          directory = daemonState;
+          user = "nix-grpc-daemon";
+          group = "nix-grpc-daemon";
+          mode = "0700";
         };
       })
 
@@ -752,25 +822,17 @@ in
         services.nix-grpc-daemon = {
           scheduler = schedulerAddress;
           advertise = "\${NIX_FARM_ADDRESS}:${toString ports.daemon}";
-          maxJobs = config.system.nixBuilds.jobs;
-          extraFlags = [
-            "--max-cores"
-            (toString config.system.nixBuilds.maxCores)
-          ]
-          ++ lib.concatMap (unit: [
-            "--build-socket"
-            "${toString unit.memoryMib}M=${unit.socket}"
-          ]) config.system.nixBuilds.buildUnits
-          ++ [
+          # With rooms, the memory of the rooms is the limit of the builds.
+          maxJobs = if builderRooms then mostBuilds else config.system.nixBuilds.jobs;
+          extraFlags = lib.optionals builderRooms [
+            "--build-rooms"
+            config.system.nixBuilds.rooms
             "--build-results"
             config.system.nixBuilds.buildResults
-            "--build-memory"
-            "${toString config.system.nixBuilds.buildMemoryMib}M"
-            "--build-memory-total"
-            "${toString config.system.nixBuilds.memoryMib}M"
-            # Where the unit of the daemon keeps its cache.
-            "--build-history"
-            "/var/cache/nix-grpc-daemon/build-memory.json"
+            "--room-memory-most"
+            "${toString config.system.nixBuilds.roomMemoryMostMib}M"
+            "--room-cpus-most"
+            (toString config.system.nixBuilds.roomCpusMost)
           ];
           minFree = "${toString cfg.builder.minFreeGiB}G";
         };
@@ -800,6 +862,60 @@ in
           nix-grpc-daemon.serviceConfig = {
             EnvironmentFile = "/run/nix-farm-address/environment";
             Slice = "builds.slice";
+          };
+        };
+      })
+
+      (mkIf (cfg.scheduler.enable && roomManager != null) {
+        services.nix-grpc-daemon.extraFlags = [
+          "--rooms"
+          roomsSocket
+          "--build-history"
+          "${daemonState}/build-history.json"
+          "--build-memory-unknown"
+          "${toString cfg.unknownBuild.memoryMib}M"
+          "--build-cpus-unknown"
+          (toString cfg.unknownBuild.cpus)
+          "--room-memory-shared"
+          "${toString cfg.sharedRoomMemoryMib}M"
+        ];
+
+        systemd = {
+          sockets.nix-farm-rooms = {
+            description = "Requests of the farm scheduler for rooms";
+            wantedBy = [ "sockets.target" ];
+            before = [ "nix-grpc-daemon.service" ];
+            socketConfig = {
+              ListenStream = roomsSocket;
+              Accept = true;
+              SocketGroup = group;
+              SocketMode = "0660";
+              MaxConnections = 256;
+            };
+          };
+
+          services = {
+            "nix-farm-rooms@" = {
+              description = "One request of the farm scheduler for rooms";
+              unitConfig.CollectMode = "inactive-or-failed";
+              serviceConfig = {
+                ExecStart = lib.getExe askRooms;
+                StandardInput = "socket";
+                StandardOutput = "socket";
+                StandardError = "journal";
+              };
+            };
+
+            nix-grpc-daemon = {
+              wants = [ "nix-farm-rooms.socket" ];
+              after = [ "nix-farm-rooms.socket" ];
+              serviceConfig = {
+                StateDirectory = baseNameOf daemonState;
+                StateDirectoryMode = "0700";
+                # The scheduler that starts knows no room that waits for a node.
+                ExecStartPre = [ "+${roomManager.forget}" ];
+              };
+            };
           };
         };
       })

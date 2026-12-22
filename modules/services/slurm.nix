@@ -98,10 +98,104 @@ let
       ++ lib.optional (partition.gres != null) "Gres=${partition.gres}"
       ++ [ "State=UP" ]
     );
-  partitionNameList = lib.mapAttrsToList partitionLine partitions;
+  # The builds of the Nix farm run in rooms: jobs of root in a partition of
+  # their own, each with the memory and the CPUs that the scheduler of the
+  # farm asks for. Slurm then knows all the memory and all the CPUs that are
+  # in use, and a room that the farm gives back is free for other jobs.
+  roomsPartition = "nix-builds";
+  roomJob = "nix-room";
+  hasNixBuilds = name: (cluster.hosts.${name}.nix_builds or null) != null;
+  roomNodes = lib.filter hasNixBuilds nodeNames;
+  roomHost = isCompute && hasNixBuilds host.id;
+  # The commands of the system know the configuration of the cluster.
+  commands = "/run/current-system/sw/bin";
+  # Above the memory of its builds, the job of a room has 64 MiB for the
+  # program of the room and a 64th part for the processes that wait for the
+  # builds: the smallest build has 256 MiB. This is the most that the builds
+  # of one room can have on a node.
+  roomMemoryMostMib = realMemoryMib: (realMemoryMib - 64) * 64 / 65;
+  openRoom = pkgs.writeShellApplication {
+    name = "nix-farm-slurm-open-room";
+    runtimeInputs = [ pkgs.coreutils ];
+    text = ''
+      mib=$1 cpus=$2 nodes=$3
+      # Slurm takes one of the nodes when the others are out.
+      exclude=$(comm -23 \
+        <(${commands}/sinfo --noheader --Node --partition=${roomsPartition} --format=%N | sort -u) \
+        <(tr ',' '\n' <<< "$nodes" | sort -u) | paste -sd, -)
+      job=$(${commands}/sbatch --parsable --partition=${roomsPartition} --job-name=${roomJob} \
+        --nodes=1 --ntasks=1 --cpus-per-task="$cpus" --mem="$((mib + 64 + mib / 64))" \
+        ''${exclude:+--exclude="$exclude"} --chdir=/ --output=/dev/null --error=/dev/null \
+        --wrap "exec ${commands}/${roomJobProgram} $((mib * 1048576)) $cpus")
+      echo "''${job%%;*}"
+    '';
+  };
+  closeRoom = pkgs.writeShellApplication {
+    name = "nix-farm-slurm-close-room";
+    text = ''
+      if [[ $(${commands}/squeue --all --noheader --jobs="$1" --format=%j 2> /dev/null) == "${roomJob}" ]]; then
+        ${commands}/scancel "$1"
+      fi
+    '';
+  };
+  listRooms = pkgs.writeShellApplication {
+    name = "nix-farm-slurm-list-rooms";
+    text = ''
+      ${commands}/squeue --all --noheader --partition=${roomsPartition} --name=${roomJob} --format=%i
+    '';
+  };
+  # A scheduler that starts knows no room that waits for a node.
+  forgetRooms = pkgs.writeShellApplication {
+    name = "nix-farm-slurm-forget-rooms";
+    text = ''
+      ${commands}/scancel --partition=${roomsPartition} --name=${roomJob} --state=PENDING || true
+    '';
+  };
+  # The job of a room. Slurm limits the memory of a job in the control group
+  # of the job, which is above the one of this step and has no process of
+  # its own.
+  roomJobProgram = "nix-builds-slurm-room";
+  roomJobScript = pkgs.writeShellApplication {
+    name = roomJobProgram;
+    runtimeInputs = [ pkgs.gnused ];
+    text = ''
+      cgroup=$(sed -n 's/^0:://p' /proc/self/cgroup)
+      exec ${commands}/systemd-cat --identifier=nix-build-room \
+        ${commands}/nix-build-room "$SLURM_JOB_ID" "$1" "$2" "/sys/fs/cgroup''${cgroup%%/step_*}"
+    '';
+  };
+  # Slurm runs it on the node when a job is over, also a job that it killed
+  # without a word to the room. Slurm takes a node out of the cluster when
+  # this fails.
+  roomEpilogName = "nix-builds-slurm-epilog";
+  roomEpilog = pkgs.writeShellScriptBin roomEpilogName ''
+    PATH=${commands}
+    export PATH
+    if [ -x ${commands}/nix-build-room-end ]; then
+      ${commands}/nix-build-room-end "''${SLURM_JOB_ID:-0}" || true
+    fi
+    exit 0
+  '';
+
+  partitionNameList =
+    lib.mapAttrsToList partitionLine partitions
+    ++ lib.optional (roomNodes != [ ]) (
+      lib.concatStringsSep " " [
+        roomsPartition
+        "Nodes=${lib.concatStringsSep "," roomNodes}"
+        "Default=NO"
+        "MaxTime=INFINITE"
+        "Hidden=YES"
+        "AllowGroups=root"
+        "State=UP"
+      ]
+    );
 in
 {
-  imports = [ ./munge-sops.nix ];
+  imports = [
+    ./munge-sops.nix
+    ../system/nix-builds.nix
+  ];
 
   options.services.slurm-cluster = {
     enable = lib.mkOption {
@@ -183,6 +277,31 @@ in
         }
       ];
 
+      system.nixBuilds = lib.mkMerge [
+        # A room of this node has no more than Slurm gives jobs on the node.
+        (lib.mkIf roomHost (
+          let
+            node = nodeAttrsFor host.id;
+          in
+          {
+            roomMemoryMostMib = roomMemoryMostMib node.realMemoryMib;
+            roomCpusMost = node.sockets * node.coresPerSocket * node.threadsPerCore;
+          }
+        ))
+        # The controller asks Slurm for the rooms.
+        (lib.mkIf (isMaster && roomNodes != [ ]) {
+          roomManager = {
+            open = lib.getExe openRoom;
+            close = lib.getExe closeRoom;
+            list = lib.getExe listRooms;
+            forget = lib.getExe forgetRooms;
+          };
+        })
+      ];
+
+      environment.systemPackages =
+        lib.optional (isCompute && roomNodes != [ ]) roomEpilog ++ lib.optional roomHost roomJobScript;
+
       services = {
         timesyncd.enable = true;
         munge.enable = true;
@@ -226,6 +345,9 @@ in
             JobAcctGatherType=jobacct_gather/cgroup
             TaskPlugin=task/cgroup,task/affinity
             PrologFlags=Contain
+          ''
+          + lib.optionalString (roomNodes != [ ]) ''
+            Epilog=${commands}/${roomEpilogName}
           '';
         };
 

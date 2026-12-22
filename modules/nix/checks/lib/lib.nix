@@ -189,7 +189,7 @@ rec {
             slurm_gres = node.gres or [ ];
             slurm_weight = node.weight or 100;
             system_reserved = if node.hostName == masterHostname then null else { memory_mib = 256; };
-            nix_builds = null;
+            nix_builds = node.nixBuilds or null;
           };
         }) clusterNodes
       );

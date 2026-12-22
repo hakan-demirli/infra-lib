@@ -682,7 +682,7 @@ let
           Memory that Slurm does not give to jobs. It covers the part of
           hardware.ram_mib that the firmware and the kernel keep, and the
           memory of everything that runs outside Slurm, except the Nix
-          builds, which nix_builds.memory_mib covers.
+          daemon of the host, which nix_builds.memory_mib covers.
         '';
       };
     };
@@ -693,15 +693,17 @@ let
       jobs = mkOption {
         type = ints.positive;
         description = ''
-          Nix builds that one client runs at the same time on this host.
-          The builds share the logical CPUs.
+          Nix builds that one client of the Nix daemon of this host runs
+          at the same time. The builds share the logical CPUs.
         '';
       };
       memory_mib = mkOption {
         type = ints.positive;
         description = ''
-          Memory that all Nix builds on this host cannot exceed together.
-          Slurm does not give this memory to jobs.
+          Memory that the Nix daemon of this host and its builds cannot
+          exceed together. Slurm does not give this memory to jobs. A build
+          of the Nix farm is not in this limit: on a Slurm node it runs in
+          a room, a job with the memory that the build needs.
         '';
       };
       evaluation_memory_mib = mkOption {
@@ -1525,7 +1527,7 @@ let
       };
       builders = mkOption {
         type = nonEmptyListOf hostId;
-        description = "Hosts that run the builds, within the limits of their nix_builds.";
+        description = "Hosts that run the builds. A builder that is a Slurm node runs each build in a room that Slurm gives.";
       };
       storage = mkOption {
         type = nonEmptyListOf hostId;
