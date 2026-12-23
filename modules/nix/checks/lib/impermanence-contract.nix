@@ -102,6 +102,34 @@ let
   persistentDirectory = evalImpermanence {
     host = mkHost { persistedPaths = [ "/persist/xilinx" ]; };
   };
+  declaredDirectories.system.impermanence.persistentDirs = [
+    "/var/lib/example"
+    {
+      directory = "/var/lib/owned";
+      user = "example";
+      group = "example";
+      mode = "0750";
+    }
+  ];
+  declared = evalImpermanence { extraModule = declaredDirectories; };
+  disabledDeclared = evalImpermanence {
+    host = mkHost { enable = false; };
+    extraModule = declaredDirectories;
+  };
+  malformedDeclared = evalImpermanence {
+    extraModule.system.impermanence.persistentDirs = [ { directory = "var/lib/example"; } ];
+  };
+  duplicateDeclared = evalImpermanence {
+    extraModule.system.impermanence.persistentDirs = [
+      {
+        directory = "/var/lib/nixos";
+        mode = "0700";
+      }
+    ];
+  };
+  declaredFile = evalImpermanence {
+    extraModule.system.impermanence.persistentDirs = [ "/etc/machine-id" ];
+  };
   storeFile = evalImpermanence {
     host = mkHost { persistedFiles = [ "/nix/var/example" ]; };
   };
@@ -163,6 +191,16 @@ let
     map (
       directory: directory.dirPath
     ) evaluated.config.environment.persistence."/persist/system".directories;
+  systemDirectoryOwners =
+    evaluated:
+    lib.listToAttrs (
+      map (
+        directory:
+        lib.nameValuePair directory.dirPath {
+          inherit (directory) user group mode;
+        }
+      ) evaluated.config.environment.persistence."/persist/system".directories
+    );
   disabledSshPersistence = evalImpermanence {
     host = mkHost { enable = false; };
     extraModule.services.openssh.enable = true;
@@ -239,6 +277,24 @@ let
     duplicate-default-file-fails = hasFailure "duplicate system persistence file" duplicateDefaultFile;
     duplicate-default-directory-fails = hasFailure "duplicate system persistence directory" duplicateDefaultDirectory;
     persistent-directory-fails = hasFailure "already persistent" persistentDirectory;
+    declared-directory-keeps-its-owner-and-mode =
+      (systemDirectoryOwners declared)."/var/lib/owned" == {
+        user = "example";
+        group = "example";
+        mode = "0750";
+      };
+    declared-path-is-a-directory-of-root =
+      (systemDirectoryOwners declared)."/var/lib/example" == {
+        user = "root";
+        group = "root";
+        mode = "0755";
+      };
+    disabled-impermanence-ignores-declared-directories =
+      !lib.any (lib.hasPrefix "host 'test-host':") (failedMessages disabledDeclared)
+      && disabledDeclared.config.environment.persistence == { };
+    malformed-declared-directory-fails = hasFailure "normalized absolute paths" malformedDeclared;
+    duplicate-declared-directory-fails = hasFailure "duplicate system persistence directory" duplicateDeclared;
+    declared-directory-and-file-fails = hasFailure "both a directory and a file" declaredFile;
     store-file-fails = hasFailure "already persistent" storeFile;
     host-identity-is-persistent =
       lib.elem "/etc/machine-id" persistedSystemFiles

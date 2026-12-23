@@ -38,8 +38,7 @@ let
   serviceStatePaths =
     lib.optional config.services.slurm.server.enable config.services.slurm.stateSaveLocation
     ++ lib.optional config.services.mysql.enable config.services.mysql.dataDir;
-  systemPaths =
-    defaultSystemPaths ++ serviceStatePaths ++ cfg.persistentDirs ++ hostImpermanence.persisted_paths;
+  systemPaths = lib.optionals hostImpermanence.enable (map (dir: dir.directory) cfg.persistentDirs);
   declaredSystemFiles = defaultSystemFiles ++ hostImpermanence.persisted_files;
   sshHostKeyFiles =
     lib.filter
@@ -232,13 +231,9 @@ let
   };
 in
 {
-  options.system.impermanence = {
-    persistentDirs = lib.mkOption {
-      type = lib.types.listOf lib.types.str;
-      default = [ ];
-      description = "Extra system-side directories to persist (e.g. /var/lib/libvirt).";
-    };
+  imports = [ ./persistent-dirs.nix ];
 
+  options.system.impermanence = {
     persistentUserDirs = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
@@ -260,6 +255,9 @@ in
 
   config = lib.mkMerge [
     {
+      system.impermanence.persistentDirs =
+        defaultSystemPaths ++ serviceStatePaths ++ hostImpermanence.persisted_paths;
+
       assertions = [
         {
           assertion =
@@ -282,7 +280,6 @@ in
               hostImpermanence.persisted_paths == [ ]
               && hostImpermanence.persisted_files == [ ]
               && homeMode == "persist-all"
-              && cfg.persistentDirs == [ ]
               && cfg.persistentUserDirs == [ ]
               && cfg.extraPersistentUserDirs == [ ]
               && cfg.persistentUserFiles == [ ]
@@ -351,7 +348,7 @@ in
 
           environment.persistence."/persist/system" = {
             hideMounts = true;
-            directories = systemPaths;
+            directories = cfg.persistentDirs;
             files = systemFiles;
           };
 
