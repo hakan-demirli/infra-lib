@@ -19,6 +19,15 @@ let
   primaryAccount = if ownerUser == null then null else ownerUser.system_account;
   user = if primaryAccount == null then "REMOTEDESKTOP_USER_UNSET" else primaryAccount.username;
 
+  hostImpermanence = if host == null then null else (host.impermanence or null);
+  userManagedHome =
+    hostImpermanence != null
+    && (hostImpermanence.enable or false)
+    && (hostImpermanence.home_mode or "persist-all") == "user-managed";
+  homeGate = lib.optional (
+    userManagedHome && primaryAccount != null
+  ) "home-storage-user@${toString primaryAccount.uid}.service";
+
   cfg = config.services.remotedesktop;
 
   edidFirmware = pkgs.runCommand "remotedesktop-edid" { } ''
@@ -148,6 +157,8 @@ in
             description = "Seed Sunshine Web UI credentials";
             wantedBy = [ "multi-user.target" ];
             before = [ "sunshine.service" ];
+            after = homeGate;
+            requires = homeGate;
             serviceConfig = {
               Type = "oneshot";
               RemainAfterExit = true;
@@ -181,6 +192,8 @@ in
                 description = "Provision the default sunshine.conf of the headless session";
                 wantedBy = [ "multi-user.target" ];
                 before = [ "sunshine.service" ];
+                after = homeGate;
+                requires = homeGate;
                 serviceConfig = {
                   Type = "oneshot";
                   RemainAfterExit = true;

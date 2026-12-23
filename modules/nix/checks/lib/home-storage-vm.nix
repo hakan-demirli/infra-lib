@@ -16,6 +16,9 @@ let
   fixtureHomePath = pkgs.runCommand "home-storage-home-manager-path" { } ''
     mkdir -p "$out/bin"
   '';
+  pairedState = pkgs.writeText "home-storage-sunshine-state" (
+    builtins.toJSON { root.named_devices = [ { name = "paired-client"; } ]; }
+  );
   mkGeneration =
     name: temporaryDefault: layout:
     pkgs.runCommand "home-storage-${name}-home-manager-generation" { } ''
@@ -34,6 +37,8 @@ let
     alice = mkGeneration "alice" true ''
       d "/home/alice/.storage/persistent/Desktop" 0700 - - - -
       L "/home/alice/Desktop" - - - - /home/alice/.storage/persistent/Desktop
+      d "/home/alice/.storage/persistent/.config/sunshine" 0700 - - - -
+      L "/home/alice/.config/sunshine" - - - - /home/alice/.storage/persistent/.config/sunshine
     '';
     bob = mkGeneration "bob" false ''
       d "/home/bob/.storage/temporary/.cache" 0700 - - - -
@@ -71,6 +76,8 @@ let
 
   host = {
     id = "home-storage-vm";
+    labels.sunshine = "headless";
+    ownership.owner = "alice";
     impermanence = {
       enable = true;
       rollback_backend = "btrfs";
@@ -109,7 +116,10 @@ pkgs.testers.runNixOSTest {
   name = "home-storage-vm";
 
   nodes.machine = {
-    imports = [ (self + "/modules/system/home-storage") ];
+    imports = [
+      (self + "/modules/system/home-storage")
+      (self + "/modules/services/desktop/remotedesktop.nix")
+    ];
 
     _module.args = {
       inherit host;
@@ -128,6 +138,8 @@ pkgs.testers.runNixOSTest {
       home = "/home/${username}";
     }) users;
 
+    services.remotedesktop.resolution = "1920x1080@60";
+
     systemd.tmpfiles.settings."20-home-storage-test" =
       publish "alice"
       // publish "bob"
@@ -142,6 +154,22 @@ pkgs.testers.runNixOSTest {
           user = "bob";
           group = "users";
           mode = "0600";
+        };
+        "/persist/home/alice/paths/.config".d = {
+          user = "alice";
+          group = "users";
+          mode = "0700";
+        };
+        "/persist/home/alice/paths/.config/sunshine".d = {
+          user = "alice";
+          group = "users";
+          mode = "0700";
+        };
+        "/persist/home/alice/paths/.config/sunshine/sunshine_state.json".C = {
+          user = "alice";
+          group = "users";
+          mode = "0600";
+          argument = toString pairedState;
         };
       };
 
@@ -165,6 +193,13 @@ pkgs.testers.runNixOSTest {
     machine.succeed("test \"$(readlink /home/alice/.local/state/nix/profiles/profile)\" = profile-1-link")
     machine.succeed("test \"$(readlink -e /home/alice/.nix-profile)\" = \"$(readlink -e ${generations.alice}/home-path)\"")
     machine.succeed("test \"$(readlink -e /home/alice/.local/state/nix/profiles/home-manager)\" = ${generations.alice}")
+
+    machine.wait_for_unit("sunshine-seed-creds.service")
+    machine.wait_for_unit("sunshine-write-conf.service")
+    machine.succeed("test \"$(readlink /home/alice/.config/sunshine)\" = /home/alice/.storage/persistent/.config/sunshine")
+    machine.succeed("test -s /persist/home/alice/paths/.config/sunshine/sunshine.conf")
+    machine.succeed("grep -q username /persist/home/alice/paths/.config/sunshine/sunshine_state.json")
+    machine.succeed("grep -q paired-client /persist/home/alice/paths/.config/sunshine/sunshine_state.json")
 
     machine.succeed("test \"$(stat -c %d:%i /home/bob)\" = \"$(stat -c %d:%i /persist/home/bob/root)\"")
     machine.succeed("test \"$(readlink /home/bob/.cache)\" = /home/bob/.storage/temporary/.cache")
@@ -216,6 +251,7 @@ pkgs.testers.runNixOSTest {
 
     machine.fail("test -e /home/alice/temporary-data")
     machine.succeed("test -e /home/alice/Desktop/persistent-data")
+    machine.succeed("grep -q paired-client /home/alice/.config/sunshine/sunshine_state.json")
     machine.succeed("test \"$(readlink -e /home/alice/.bashrc)\" = ${fixtureFile}")
     machine.succeed("test -e /home/alice/.boot-replayed")
     machine.succeed("test -e /home/bob/persistent-data")
