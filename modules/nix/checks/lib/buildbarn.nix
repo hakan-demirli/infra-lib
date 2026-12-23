@@ -215,7 +215,10 @@ let
   '';
 
   common = {
-    imports = [ ../../../services/buildbarn ];
+    imports = [
+      ../../../system/persistent-dirs.nix
+      ../../../services/buildbarn
+    ];
     services.cluster-buildbarn = {
       schedulerHost = "scheduler";
       storageHosts = [

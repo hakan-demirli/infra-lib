@@ -17,6 +17,7 @@ let
       };
       modules = [
         inputs.impermanence.nixosModules.impermanence
+        (self + "/modules/system/persistent-dirs.nix")
         (self + module)
         {
           boot.isContainer = true;

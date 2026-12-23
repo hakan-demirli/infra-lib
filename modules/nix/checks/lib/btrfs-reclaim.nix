@@ -2,34 +2,28 @@
 pkgs.testers.runNixOSTest {
   name = "btrfs-reclaim";
 
-  nodes.machine =
-    { lib, ... }:
-    {
-      imports = [ (self + "/modules/common/btrfs.nix") ];
+  nodes.machine = {
+    imports = [
+      (self + "/modules/system/persistent-dirs.nix")
+      (self + "/modules/common/btrfs.nix")
+    ];
 
-      options.system.impermanence.persistentDirs = lib.mkOption {
-        type = lib.types.listOf lib.types.str;
-        default = [ ];
-      };
-
-      config = {
-        virtualisation = {
-          emptyDiskImages = [
-            {
-              size = 1024;
-              driveConfig.deviceExtraOpts.serial = "data";
-            }
-          ];
-          fileSystems."/data" = {
-            device = "/dev/disk/by-id/virtio-data";
-            fsType = "btrfs";
-            autoFormat = true;
-          };
-        };
-
-        system.stateVersion = "26.05";
+    virtualisation = {
+      emptyDiskImages = [
+        {
+          size = 1024;
+          driveConfig.deviceExtraOpts.serial = "data";
+        }
+      ];
+      fileSystems."/data" = {
+        device = "/dev/disk/by-id/virtio-data";
+        fsType = "btrfs";
+        autoFormat = true;
       };
     };
+
+    system.stateVersion = "26.05";
+  };
 
   testScript = ''
     start_all()

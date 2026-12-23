@@ -1,7 +1,15 @@
 { inputs }:
-{ lib, ... }:
 {
-  imports = [ inputs.impermanence.nixosModules.impermanence ];
+  config,
+  lib,
+  host,
+  ...
+}:
+{
+  imports = [
+    inputs.impermanence.nixosModules.impermanence
+    ../../../../system/persistent-dirs.nix
+  ];
 
   virtualisation.fileSystems."/persist/system" = {
     fsType = lib.mkForce "tmpfs";
@@ -13,6 +21,7 @@
     hideMounts = true;
     directories = [
       "/var/lib/nixos"
-    ];
+    ]
+    ++ lib.optionals (host.impermanence.enable or false) config.system.impermanence.persistentDirs;
   };
 }

@@ -73,7 +73,10 @@ in
     { schedulerHost, builderHosts }:
     { config, ... }:
     {
-      imports = [ ../../../../services/nix-farm ];
+      imports = [
+        ../../../../system/persistent-dirs.nix
+        ../../../../services/nix-farm
+      ];
 
       services.cluster-nix-farm = {
         inherit schedulerHost builderHosts;
