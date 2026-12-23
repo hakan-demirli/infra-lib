@@ -146,6 +146,7 @@ in
       ;
     mkHost = mkHostFn;
     hardware = import (libDir + "/hardware.nix");
+    ports = import (libDir + "/fleet-ports.nix");
     mkRelocatedClosure = import (libDir + "/relocated-closure");
     mkOciSecurityList = import (libDir + "/oci-security-list");
     mkForgeFlow = import (libDir + "/forge-flow.nix") {

@@ -6,7 +6,7 @@
 }:
 let
   gpu = if host == null then null else (host.hardware.gpu or null);
-  hasNvidia = gpu != null && lib.hasInfix "nvidia" gpu;
+  hasNvidia = (import ../lib/hardware.nix).hasNvidia { inherit gpu; };
   hybridAmd = gpu == "amd+nvidia";
   hybridIntel = gpu == "intel+nvidia";
   hybrid = hybridAmd || hybridIntel;

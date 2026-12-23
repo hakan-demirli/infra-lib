@@ -371,6 +371,7 @@ in
   inherit
     aclRules
     deployPlan
+    tags
     hostPolicyTags
     userGroups
     sshGrants
