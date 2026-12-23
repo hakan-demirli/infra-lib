@@ -944,11 +944,24 @@ let
       && storage.replication_factor == 1
       && nixFarmBuilder.services.nix-grpc-daemon.accessRules != [ ]
       && nixFarmBuilder.services.nix-grpc-daemon.tls.clientCaFile == "/run/nix-farm/ca.crt";
+    nix-farm-declares-the-state-of-each-role-as-persistent =
+      persistentDirectories nixFarmScheduler == [
+        "/var/lib/garage"
+        "/var/lib/nix-farm-storage-key"
+      ]
+      &&
+        persistentDirectories nixFarmSchedulerWithRooms == [
+          "/var/lib/garage"
+          "/var/lib/nix-farm-storage-key"
+          "/var/lib/nix-grpc-daemon"
+        ]
+      && persistentDirectories nixFarmBuilder == [ "/var/lib/garage" ];
     nix-farm-leaves-a-host-outside-the-farm-alone =
       !nixFarmOutsider.services.nix-grpc-daemon.enable
       && !nixFarmOutsider.services.nix-grpc-farm-lb.enable
       && !nixFarmOutsider.services.garage.enable
-      && !nixFarmOutsider.programs.nix-grpc-store.enable;
+      && !nixFarmOutsider.programs.nix-grpc-store.enable
+      && persistentDirectories nixFarmOutsider == [ ];
     nix-builds-leave-a-host-without-limits-alone =
       !nixBuildsUnset.system.nixBuilds.enable
       && !(nixBuildsUnset.systemd.slices ? builds-nix)

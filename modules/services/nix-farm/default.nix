@@ -71,7 +71,6 @@ let
   loopback = "127.0.0.1";
   storageState = "/var/lib/garage";
   storageKeyState = "/var/lib/nix-farm-storage-key";
-  impermanenceEnabled = host != null && (host.impermanence.enable or false);
 
   credential = unit: name: "/run/credentials/${unit}.service/${name}";
 
@@ -336,12 +335,6 @@ in
         reach each other on the tailnet, which is the only network where
         the service ports are open.
       '';
-    };
-
-    persistentRoot = mkOption {
-      type = types.str;
-      default = "/persist/system";
-      description = "Impermanence root that keeps the objects of the cache.";
     };
 
     openFirewall = mkOption {
@@ -792,10 +785,8 @@ in
             cfg.storage.enable && !lib.hasPrefix "${storageState}/" cfg.storage.dataDirectory
           ) "d ${cfg.storage.dataDirectory} 0700 garage garage -";
         };
-      }
 
-      (lib.optionalAttrs impermanenceEnabled {
-        environment.persistence.${cfg.persistentRoot}.directories = [
+        system.impermanence.persistentDirs = [
           {
             directory = storageState;
             user = "garage";
@@ -814,7 +805,7 @@ in
           group = "nix-grpc-daemon";
           mode = "0700";
         };
-      })
+      }
 
       (mkIf cfg.builder.enable {
         system.nixBuilds.buildSocketGroup = group;
