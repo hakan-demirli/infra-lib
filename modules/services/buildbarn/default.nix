@@ -37,7 +37,6 @@ let
   storageDirectory = "${stateDirectory}/storage";
   workerDirectory = "${stateDirectory}/worker";
   homesFile = "${stateDirectory}/router/homes.json";
-  impermanenceEnabled = host != null && (host.impermanence.enable or false);
 
   anyRole = cfg.storage.enable || cfg.frontend.enable || cfg.scheduler.enable || cfg.worker.enable;
 
@@ -160,12 +159,6 @@ in
         reach each other on the tailnet, which is the only network where
         the service ports are open.
       '';
-    };
-
-    persistentRoot = mkOption {
-      type = types.str;
-      default = "/persist/system";
-      description = "Impermanence root that keeps the CAS, the router state and the affinity state.";
     };
 
     openFirewall = mkOption {
@@ -329,38 +322,33 @@ in
       ];
     }
 
-    (mkIf anyRole (
-      lib.mkMerge [
-        {
-          users.users.buildbarn = {
-            isSystemUser = true;
-            group = "buildbarn";
-            description = "Buildbarn";
-          };
-          users.groups.buildbarn = { };
+    (mkIf anyRole {
+      users.users.buildbarn = {
+        isSystemUser = true;
+        group = "buildbarn";
+        description = "Buildbarn";
+      };
+      users.groups.buildbarn = { };
 
-          systemd.slices.buildbarn = {
-            description = "Buildbarn";
-            sliceConfig.CPUWeight = cfg.cpuWeight;
-          };
+      systemd.slices.buildbarn = {
+        description = "Buildbarn";
+        sliceConfig.CPUWeight = cfg.cpuWeight;
+      };
 
-          networking.firewall.allowedTCPPorts = lib.mkIf cfg.openFirewall (
-            lib.optional cfg.storage.enable ports.storage
-            ++ lib.optional cfg.frontend.enable ports.frontend
-            ++ lib.optionals cfg.scheduler.enable [
-              ports.schedulerClients
-              ports.schedulerWorkers
-            ]
-          );
-        }
-        (lib.optionalAttrs impermanenceEnabled {
-          environment.persistence.${cfg.persistentRoot}.directories =
-            lib.optional cfg.storage.enable (persistedDirectory storageDirectory)
-            ++ lib.optional cfg.scheduler.enable (persistedDirectory (dirOf homesFile))
-            ++ lib.optional cfg.worker.affinity.enable (persistedDirectory cfg.affinityStateDirectory);
-        })
-      ]
-    ))
+      networking.firewall.allowedTCPPorts = lib.mkIf cfg.openFirewall (
+        lib.optional cfg.storage.enable ports.storage
+        ++ lib.optional cfg.frontend.enable ports.frontend
+        ++ lib.optionals cfg.scheduler.enable [
+          ports.schedulerClients
+          ports.schedulerWorkers
+        ]
+      );
+
+      system.impermanence.persistentDirs =
+        lib.optional cfg.storage.enable (persistedDirectory storageDirectory)
+        ++ lib.optional cfg.scheduler.enable (persistedDirectory (dirOf homesFile))
+        ++ lib.optional cfg.worker.affinity.enable (persistedDirectory cfg.affinityStateDirectory);
+    })
 
     (mkIf cfg.storage.enable {
       systemd.services.buildbarn-storage = service {

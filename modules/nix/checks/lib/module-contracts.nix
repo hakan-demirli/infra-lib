@@ -292,20 +292,13 @@ let
     config:
     config.networking.firewall.interfaces.${config.services.tailscale.interfaceName}.allowedTCPPorts;
   jellyfin = evalModule "/modules/services/jellyfin.nix" { };
-  buildbarnImpermanent =
-    evalModuleOn
-      {
-        id = "storage";
-        impermanence.enable = true;
-      }
-      "/modules/services/buildbarn"
-      {
-        services.cluster-buildbarn = {
-          schedulerHost = "scheduler";
-          storageHosts = [ "storage" ];
-          frontend.enable = true;
-        };
-      };
+  buildbarnStorage = evalModuleOn { id = "storage"; } "/modules/services/buildbarn" {
+    services.cluster-buildbarn = {
+      schedulerHost = "scheduler";
+      storageHosts = [ "storage" ];
+      frontend.enable = true;
+    };
+  };
   buildbarnWorker = evalModuleOn { id = "worker"; } "/modules/services/buildbarn" {
     services.cluster-buildbarn = {
       schedulerHost = "scheduler";
@@ -386,6 +379,8 @@ let
     services.cluster-nix-farm.builder.enable = true;
   };
   nixFarmOutsider = nixFarmOn "outsider" { };
+  persistentDirectories =
+    evaluated: map (dir: dir.directory) evaluated.system.impermanence.persistentDirs;
   reverseSsh =
     tailnetOnly:
     evalModule "/modules/services/reverse-ssh-server.nix" {
@@ -542,9 +537,8 @@ let
       ]
       && !lib.elem 8096 jellyfin.networking.firewall.allowedTCPPorts
       && !hasFailure "tailnetOnlyTCPPorts" jellyfin;
-    buildbarn-persists-storage-on-impermanent-hosts = lib.any (
-      d: d.directory == "/var/lib/buildbarn/storage"
-    ) buildbarnImpermanent.environment.persistence."/persist/system".directories;
+    buildbarn-declares-the-storage-directory-as-persistent =
+      persistentDirectories buildbarnStorage == [ "/var/lib/buildbarn/storage" ];
     buildbarn-runs-each-action-in-its-own-runner =
       let
         units = buildbarnWorker.systemd.services;
