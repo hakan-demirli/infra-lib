@@ -30,6 +30,50 @@ let
   held = name: build name "head -c 300m /dev/zero > /dev/shm/held; sleep 10; echo held > $out";
   medium = held "medium";
 
+  # A build that takes memory of its own until the kernel has to free the
+  # pages of a small file again and again, and then reads on. With little
+  # memory it does almost no work, and the kernel does not end it.
+  stalls = pkgs.writeText "stalls.nix" ''
+    derivation {
+      name = "stalls";
+      system = "${system}";
+      builder = builtins.storePath "${pkgs.python3}" + "/bin/python3";
+      args = [ "-c" ${builtins.toJSON ''
+        import mmap
+        import os
+        import random
+        import time
+
+        size = 8 << 20
+        with open("data", "wb") as data:
+            data.write(os.urandom(size))
+        data = open("data", "rb")
+        pages = mmap.mmap(data.fileno(), 0, prot=mmap.PROT_READ)
+
+
+        def reads():
+            started = time.monotonic()
+            total = 0
+            for _ in range(20000):
+                total += pages[random.randrange(0, size, 4096)]
+            return time.monotonic() - started
+
+
+        usual = min(reads() for _ in range(5))
+        held = []
+        while len(held) < 350 and reads() < 20 * usual:
+            block = bytearray(4 << 20)
+            for at in range(0, len(block), 4096):
+                block[at] = 1
+            held.append(block)
+        for _ in range(600):
+            reads()
+        with open(os.environ["out"], "w") as out:
+            out.write("done\n")
+      ''} ];
+    }
+  '';
+
   # What a resource manager does for a room: the control group of the room has
   # no process of its own, and the program of the room runs in a child of it.
   startRoom = pkgs.writeShellScript "start-room" ''
@@ -97,7 +141,7 @@ pkgs.testers.runNixOSTest {
     environment.systemPackages = [ pkgs.python3 ];
 
     virtualisation = {
-      memorySize = 2048;
+      memorySize = 3072;
       additionalPaths = [ busybox ];
     };
 
@@ -106,6 +150,7 @@ pkgs.testers.runNixOSTest {
 
   testScript = ''
     import json
+    import time
 
     machine.wait_for_unit("multi-user.target")
 
@@ -232,5 +277,23 @@ pkgs.testers.runNixOSTest {
         machine.wait_until_fails("test -e /sys/fs/cgroup/system.slice/room-1.service")
         machine.wait_until_succeeds("test -s /tmp/left.status")
         assert machine.succeed("cat /tmp/left.status").strip() == "1"
+
+    with subtest("a build that fills its memory and does no more work ends early, as a build over its memory"):
+        open_room(3, 2048 * mib)
+        started = time.monotonic()
+        status, output, usage = in_room("stalls", "${stalls}", 3, 1024 * mib)
+        print(f"the build that stalls ended after {time.monotonic() - started:.0f} seconds: {usage}")
+        assert status != 0 and usage["result"] == "oom-kill" and usage["memory_limit_hits"] > 0, (output, usage)
+        machine.succeed(
+            f"journalctl -u room-3.service -o cat | grep -q 'build-stalls was at its limit of {1024 * mib} bytes for 30 seconds'"
+        )
+        machine.succeed("systemctl is-active room-3.service")
+
+    with subtest("the same build with enough memory runs to its end"):
+        started = time.monotonic()
+        status, output, usage = in_room("has-memory", "${stalls}", 3, 2048 * mib)
+        print(f"the build with enough memory ended after {time.monotonic() - started:.0f} seconds: {usage}")
+        assert status == 0 and usage["result"] == "success", (output, usage)
+        machine.fail("journalctl -u room-3.service -o cat | grep -q 'build-has-memory was at its limit'")
   '';
 }

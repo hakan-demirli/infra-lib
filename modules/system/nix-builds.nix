@@ -18,6 +18,123 @@ let
     )
   );
 
+  # The kernel ends a build over its memory only when it can free no more.
+  # A build that fills its memory with its own data leaves no memory for the
+  # pages of its programs: the kernel frees them and reads them again without
+  # end, the build does no work, and the kernel does not end it. After this
+  # time in that condition, the room ends the build as one over its memory.
+  stallSeconds = 30;
+
+  # Ends the build of a control group that stays at its own limit with almost
+  # no pages of files left that the kernel can free. Its status is 0 only then.
+  stallWatch = pkgs.writeCBin "nix-build-stall" ''
+    #include <errno.h>
+    #include <fcntl.h>
+    #include <poll.h>
+    #include <stdio.h>
+    #include <stdlib.h>
+    #include <string.h>
+    #include <time.h>
+    #include <unistd.h>
+
+    static int opened(const char *cgroup, const char *file, int flags)
+    {
+        char path[4096];
+        snprintf(path, sizeof path, "%s/%s", cgroup, file);
+        return open(path, flags | O_CLOEXEC);
+    }
+
+    /* The text of a file of the control group. */
+    static const char *text(const char *cgroup, const char *file)
+    {
+        static char said[8192];
+        int fd = opened(cgroup, file, O_RDONLY);
+        ssize_t size = fd < 0 ? -1 : read(fd, said, sizeof said - 1);
+        if (fd >= 0)
+            close(fd);
+        said[size < 0 ? 0 : size] = 0;
+        return said;
+    }
+
+    /* The number after a name at the start of a line. 0: no such line. */
+    static long long field(const char *said, const char *name)
+    {
+        size_t length = strlen(name);
+        for (const char *line = said; line && *line; line = strchr(line, '\n'), line = line ? line + 1 : line)
+            if (strncmp(line, name, length) == 0 && line[length] == ' ')
+                return atoll(line + length + 1);
+        return 0;
+    }
+
+    static long long now(void)
+    {
+        struct timespec at;
+        clock_gettime(CLOCK_MONOTONIC, &at);
+        return at.tv_sec;
+    }
+
+    int main(int argc, char **argv)
+    {
+        if (argc != 3) {
+            fprintf(stderr, "usage: %s CONTROL-GROUP SECONDS\n", argv[0]);
+            return 64;
+        }
+        const char *cgroup = argv[1];
+        long long seconds = atoll(argv[2]);
+
+        /* The kernel gives an event each time that the control group is at its own limit. */
+        int events = opened(cgroup, "memory.events.local", O_RDONLY);
+        if (events < 0) {
+            perror("nix-build-stall: memory.events.local");
+            return 1;
+        }
+        char seen[512];
+        if (read(events, seen, sizeof seen) < 0)
+            return 1;
+
+        long long since = 0;
+        for (;;) {
+            struct pollfd watched = {.fd = events, .events = POLLPRI};
+            int ready = poll(&watched, 1, 2000);
+            if (ready < 0 && errno == EINTR)
+                continue;
+            if (ready < 0)
+                return 1;
+            if (ready == 0) {
+                since = 0;
+                continue;
+            }
+            /* The next event comes after a read. An error: the control group is gone. */
+            if (lseek(events, 0, SEEK_SET) < 0 || read(events, seen, sizeof seen) <= 0)
+                return 1;
+
+            long long most = atoll(text(cgroup, "memory.max"));
+            long long held = atoll(text(cgroup, "memory.current"));
+            const char *stat = text(cgroup, "memory.stat");
+            long long files = field(stat, "inactive_file") + field(stat, "active_file");
+            /* At its limit, with almost no file pages left that the kernel can free. */
+            if (most > 0 && held >= most / 16 * 15 && files < most / 32) {
+                if (since == 0)
+                    since = now();
+                if (now() - since >= seconds) {
+                    int kill = opened(cgroup, "cgroup.kill", O_WRONLY);
+                    if (kill < 0 || write(kill, "1", 1) < 0) {
+                        perror("nix-build-stall: cgroup.kill");
+                        return 1;
+                    }
+                    fprintf(stderr,
+                            "nix-build-stall: %s was at its limit of %lld bytes for %lld seconds with %lld bytes of files left to free, the build ends\n",
+                            cgroup, most, seconds, files);
+                    return 0;
+                }
+            } else {
+                since = 0;
+            }
+            sleep(1);
+        }
+    }
+  '';
+
   # One build in a room. The client names its build and the memory of the
   # build in the first line. After that line the connection carries the
   # protocol of the Nix daemon.
@@ -47,6 +164,9 @@ let
       echo 0 > "$cgroup/memory.swap.max"
       echo 1 > "$cgroup/memory.oom.group"
 
+      ${stallWatch}/bin/nix-build-stall "$cgroup" ${toString stallSeconds} < /dev/null > /dev/null &
+      watch=$!
+
       status=0
       (
         echo "$BASHPID" > "$cgroup/cgroup.procs" || exit 70
@@ -61,12 +181,22 @@ let
       # The client reads the end of its connection now, and its result after that.
       exec <&- >&-
 
+      kill "$watch" 2> /dev/null || true
+      stalled=no
+      if wait "$watch"; then
+        stalled=yes
+      fi
+
       # The kernel counts for the build only the times that its own limit left no memory.
       peak=$(< "$cgroup/memory.peak")
       hits=$(awk '/^oom /{print $2}' "$cgroup/memory.events.local")
       kills=$(awk '/^oom_kill /{print $2}' "$cgroup/memory.events")
       cpu=$(awk '/^usage_usec /{print $2}' "$cgroup/cpu.stat")
-      if ((kills > 0)); then
+      if [[ $stalled == yes ]]; then
+        # A build that the watch ended is a build over its memory.
+        result=oom-kill
+        hits=$(awk '/^max /{print $2}' "$cgroup/memory.events.local")
+      elif ((kills > 0)); then
         result=oom-kill
       elif ((status == 0)); then
         result=success
