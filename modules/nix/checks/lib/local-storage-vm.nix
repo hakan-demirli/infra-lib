@@ -7,10 +7,14 @@ let
   inherit (pkgs) lib;
   inherit (pkgs.stdenv.hostPlatform) system;
 
+  extraDisks.joined = [ "/dev/disk/by-id/virtio-scratch-extra" ];
   mkHost = id: {
     inherit id;
     local_storage = {
-      scratch.disk = "/dev/disk/by-id/virtio-scratch";
+      scratch = {
+        disk = "/dev/disk/by-id/virtio-scratch";
+        extra_disks = extraDisks.${id} or [ ];
+      };
       persistent_tmp = [ "opencode" ];
     };
     monitoring = {
@@ -57,7 +61,8 @@ let
         }
       ];
     }).config;
-  formatScript = (declared "attached").system.build.formatScript;
+  formatScript = id: (declared id).system.build.formatScript;
+  extraDevice = "/dev/disk/by-partlabel/disk-extra-scratch-0-scratch";
 
   mkNode = id: {
     imports = storageModules ++ [ (self + "/modules/common/node-exporter.nix") ];
@@ -91,7 +96,21 @@ pkgs.testers.runNixOSTest {
           driveConfig.deviceExtraOpts.serial = "scratch";
         }
       ];
-      system.extraDependencies = [ formatScript ];
+      system.extraDependencies = [ (formatScript "attached") ];
+    };
+    joined = {
+      imports = [ (mkNode "joined") ];
+      virtualisation.emptyDiskImages = [
+        {
+          size = 1024;
+          driveConfig.deviceExtraOpts.serial = "scratch";
+        }
+        {
+          size = 1024;
+          driveConfig.deviceExtraOpts.serial = "scratch-extra";
+        }
+      ];
+      system.extraDependencies = [ (formatScript "joined") ];
     };
   };
 
@@ -127,7 +146,7 @@ pkgs.testers.runNixOSTest {
 
     with subtest("the host mounts the declared disk at boot"):
         attached.wait_for_unit("multi-user.target", timeout=300)
-        attached.succeed("${formatScript}")
+        attached.succeed("${formatScript "attached"}")
         attached.reboot()
         attached.wait_for_unit("multi-user.target", timeout=300)
         attached.succeed("mountpoint -q /scratch")
@@ -142,5 +161,40 @@ pkgs.testers.runNixOSTest {
         assert series("attached", "fleet_local_storage_disk_present", 'disk="virtio-scratch"', 1) in exported, exported
         assert series("attached", "fleet_local_storage_mounted", 'mountpoint="/scratch"', 1) in exported, exported
         assert series("attached", "fleet_local_storage_mounted", 'mountpoint="/tmp/opencode"', 1) in exported, exported
+
+    missing.shutdown()
+    attached.shutdown()
+    joined.start(allow_reboot=True)
+
+    with subtest("the host mounts one filesystem on the joined disks at boot"):
+        joined.wait_for_unit("multi-user.target", timeout=300)
+        joined.succeed("${formatScript "joined"}")
+        joined.reboot()
+        joined.wait_for_unit("multi-user.target", timeout=300)
+        joined.succeed("mountpoint -q /scratch")
+        joined.succeed("mountpoint -q /tmp/opencode")
+        joined.succeed("test \"$(btrfs filesystem show /scratch | grep -c devid)\" = 2")
+        profiles = joined.succeed("btrfs filesystem df /scratch")
+        assert "Data, single" in profiles, profiles
+        assert "Metadata, RAID1" in profiles, profiles
+        assert "System, RAID1" in profiles, profiles
+
+    with subtest("the joined disks are exported"):
+        exported = metrics(joined)
+        assert series("joined", "fleet_local_storage_disk_present", 'disk="virtio-scratch"', 1) in exported, exported
+        assert series("joined", "fleet_local_storage_disk_present", 'disk="virtio-scratch-extra"', 1) in exported, exported
+        assert series("joined", "fleet_local_storage_mounted", 'mountpoint="/scratch"', 1) in exported, exported
+
+    with subtest("the host boots without a part of the joined filesystem"):
+        joined.succeed("systemctl stop tmp-opencode.mount scratch.mount")
+        joined.succeed("wipefs --all ${extraDevice}")
+        joined.reboot()
+        joined.wait_for_unit("multi-user.target", timeout=300)
+        joined.wait_for_unit("sshd.service")
+        joined.succeed("systemctl is-active dbus.socket")
+        joined.fail("mountpoint -q /scratch")
+        joined.fail("mountpoint -q /tmp/opencode")
+        exported = metrics(joined)
+        assert series("joined", "fleet_local_storage_mounted", 'mountpoint="/scratch"', 0) in exported, exported
   '';
 }

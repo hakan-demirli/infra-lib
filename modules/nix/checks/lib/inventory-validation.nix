@@ -743,6 +743,26 @@ let
       };
     };
 
+    local-storage-accepts-extra-scratch-disks = {
+      desc = "local_storage accepts more by-id disks for /scratch";
+      expectFail = false;
+      files = {
+        "users/inventory-user.nix" = validUser "inventory-user";
+        "deployment-roles/compute-role.nix" = validDeploymentRole "compute-role";
+        "hosts/lab/h-storage.nix" = validHost "h-storage" ''
+          disko = {
+            root_disk = "/dev/disk/by-id/test-root-disk";
+            layout = "ext4-single";
+            managed = true;
+          };
+          local_storage.scratch = {
+            disk = "/dev/disk/by-id/test-scratch-disk";
+            extra_disks = [ "/dev/disk/by-id/test-extra-disk" ];
+          };
+        '';
+      };
+    };
+
     local-storage-rejects-tmp-disk = {
       desc = "local_storage cannot put /tmp on a disk";
       expectFail = true;
@@ -790,6 +810,63 @@ let
             managed = true;
           };
           local_storage.scratch.disk = "/dev/disk/by-id/test-root-disk";
+        '';
+      };
+    };
+
+    local-storage-rejects-extra-disks-without-scratch-disk = {
+      desc = "local_storage.scratch.extra_disks requires a scratch disk";
+      expectFail = true;
+      files = {
+        "users/inventory-user.nix" = validUser "inventory-user";
+        "deployment-roles/compute-role.nix" = validDeploymentRole "compute-role";
+        "hosts/lab/h-storage.nix" = validHost "h-storage" ''
+          disko = {
+            root_disk = "/dev/disk/by-id/test-root-disk";
+            layout = "ext4-single";
+            managed = true;
+          };
+          local_storage.scratch.extra_disks = [ "/dev/disk/by-id/test-extra-disk" ];
+        '';
+      };
+    };
+
+    local-storage-rejects-repeated-disk = {
+      desc = "local_storage disks are unique";
+      expectFail = true;
+      files = {
+        "users/inventory-user.nix" = validUser "inventory-user";
+        "deployment-roles/compute-role.nix" = validDeploymentRole "compute-role";
+        "hosts/lab/h-storage.nix" = validHost "h-storage" ''
+          disko = {
+            root_disk = "/dev/disk/by-id/test-root-disk";
+            layout = "ext4-single";
+            managed = true;
+          };
+          local_storage.scratch = {
+            disk = "/dev/disk/by-id/test-scratch-disk";
+            extra_disks = [ "/dev/disk/by-id/test-scratch-disk" ];
+          };
+        '';
+      };
+    };
+
+    local-storage-rejects-root-disk-as-extra-disk = {
+      desc = "local_storage.scratch.extra_disks must not hold the root disk";
+      expectFail = true;
+      files = {
+        "users/inventory-user.nix" = validUser "inventory-user";
+        "deployment-roles/compute-role.nix" = validDeploymentRole "compute-role";
+        "hosts/lab/h-storage.nix" = validHost "h-storage" ''
+          disko = {
+            root_disk = "/dev/disk/by-id/test-root-disk";
+            layout = "ext4-single";
+            managed = true;
+          };
+          local_storage.scratch = {
+            disk = "/dev/disk/by-id/test-scratch-disk";
+            extra_disks = [ "/dev/disk/by-id/test-root-disk" ];
+          };
         '';
       };
     };

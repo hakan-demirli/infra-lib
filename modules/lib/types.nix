@@ -644,6 +644,15 @@ let
         default = null;
         description = "Disk for this role. The host boots without the disk.";
       };
+      extra_disks = mkOption {
+        type = listOf diskById;
+        default = [ ];
+        description = ''
+          More disks for this role. They join the filesystem of `disk`
+          as one volume without redundancy, so the role needs every
+          disk. The host boots without any of them.
+        '';
+      };
     };
   };
 

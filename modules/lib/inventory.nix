@@ -490,6 +490,7 @@ let
       s = h.local_storage;
       disk = s.scratch.disk;
       hasDisk = disk != null;
+      disks = optional hasDisk disk ++ s.scratch.extra_disks;
     in
     concatLists [
       (optional (
@@ -499,11 +500,17 @@ let
         hasDisk && (h.disko == null || !h.disko.managed)
       ) "host '${h.id}' declares a local_storage disk while disko.managed=false")
       (optional (
-        hasDisk && h.disko != null && h.disko.root_disk == disk
+        h.disko != null && elem h.disko.root_disk disks
       ) "host '${h.id}' uses its disko.root_disk as a local_storage disk")
       (optional (
-        hasDisk && elem disk (map (osd: osd.path) h.ceph.osd_disks)
+        intersectLists disks (map (osd: osd.path) h.ceph.osd_disks) != [ ]
       ) "host '${h.id}' uses a ceph.osd_disks path as a local_storage disk")
+      (optional (
+        !hasDisk && s.scratch.extra_disks != [ ]
+      ) "host '${h.id}' sets local_storage.scratch.extra_disks without local_storage.scratch.disk")
+      (optional (
+        length disks != length (unique disks)
+      ) "host '${h.id}' declares a local_storage disk more than once")
       (optional (
         s.scratch.disk == null && s.persistent_tmp != [ ]
       ) "host '${h.id}' sets local_storage.persistent_tmp without local_storage.scratch.disk")

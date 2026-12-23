@@ -29,6 +29,7 @@ let
   evalStorage =
     {
       scratch ? null,
+      extraDisks ? [ ],
       persistentTmp ? [ ],
     }:
     (inputs.nixpkgs.lib.nixosSystem {
@@ -37,7 +38,10 @@ let
         host = {
           id = "test-host";
           local_storage = {
-            scratch.disk = scratch;
+            scratch = {
+              disk = scratch;
+              extra_disks = extraDisks;
+            };
             persistent_tmp = persistentTmp;
           };
         };
@@ -54,14 +58,21 @@ let
     }).config;
 
   disk = "/dev/disk/by-id/nvme-a";
+  extraDisk = "/dev/disk/by-id/nvme-b";
 
   none = evalStorage { };
   scratch = evalStorage {
     scratch = disk;
     persistentTmp = [ "opencode" ];
   };
+  joined = evalStorage {
+    scratch = disk;
+    extraDisks = [ extraDisk ];
+  };
 
   scratchDevice = "/dev/disk/by-partlabel/disk-scratch-scratch";
+  extraDevice = "/dev/disk/by-partlabel/disk-extra-scratch-0-scratch";
+  mkfsArgs = config: config.disko.devices.disk.scratch.content.partitions.scratch.content.extraArgs;
   prepare = scratch.systemd.services.local-storage-scratch-prepare;
 
   checks = {
@@ -81,6 +92,33 @@ let
         "nofail"
         "x-systemd.device-timeout=10s"
       ];
+    one-disk-keeps-the-mkfs-defaults =
+      mkfsArgs scratch == [
+        "-f"
+        "-L"
+        "scratch"
+      ];
+
+    extra-disk-joins-the-filesystem =
+      joined.disko.devices.disk.scratch.device == disk
+      && joined.disko.devices.disk.extra-scratch-0.device == extraDisk
+      && joined.disko.devices.disk.extra-scratch-0.content.partitions.scratch.content == null
+      && joined.fileSystems."/scratch".device == scratchDevice
+      &&
+        mkfsArgs joined == [
+          "-f"
+          "-L"
+          "scratch"
+          "-d"
+          "single"
+          "-m"
+          "raid1"
+          extraDevice
+        ];
+    extra-disk-is-partitioned-before-mkfs = lib.hasInfix ":disk-extra-scratch-0-scratch" (
+      lib.head (lib.splitString "mkfs.btrfs" joined.disko.devices._create)
+    );
+
     tmp-stays-on-the-root-disk =
       !scratch.fileSystems ? "/tmp" && !scratch.systemd.services ? local-storage-tmp-reset;
 

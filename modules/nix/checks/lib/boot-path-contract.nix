@@ -9,6 +9,7 @@ let
 
   rootDisk = "/dev/disk/by-id/nvme-root";
   otherDisk = "/dev/disk/by-id/nvme-other";
+  extraDisk = "/dev/disk/by-id/nvme-extra";
 
   evaluate =
     {
@@ -74,8 +75,21 @@ let
     });
     local-storage-is-accepted = accepts (evaluate {
       host.local_storage = {
-        scratch.disk = otherDisk;
+        scratch = {
+          disk = otherDisk;
+          extra_disks = [ ];
+        };
         persistent_tmp = [ "opencode" ];
+      };
+      extraModule = root;
+    });
+    joined-local-storage-is-accepted = accepts (evaluate {
+      host.local_storage = {
+        scratch = {
+          disk = otherDisk;
+          extra_disks = [ extraDisk ];
+        };
+        persistent_tmp = [ ];
       };
       extraModule = root;
     });

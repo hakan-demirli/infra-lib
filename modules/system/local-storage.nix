@@ -10,7 +10,35 @@
 let
   storage = if host == null then null else (host.local_storage or null);
   scratchDisk = if storage == null then null else storage.scratch.disk;
+  extraDisks = if storage == null then [ ] else storage.scratch.extra_disks;
   persistentTmp = if storage == null then [ ] else storage.persistent_tmp;
+
+  # disko formats the disks in the order of their names. mkfs for the disk
+  # "scratch" names the partitions of the extra disks, so the names of the
+  # extra disks sort before "scratch".
+  extraDiskNames = lib.genList (index: "extra-scratch-${toString index}") (lib.length extraDisks);
+  extraDiskDevices = lib.listToAttrs (
+    lib.zipListsWith (
+      name: device:
+      lib.nameValuePair name {
+        type = "disk";
+        inherit device;
+        content = {
+          type = "gpt";
+          partitions.scratch.size = "100%";
+        };
+      }
+    ) extraDiskNames extraDisks
+  );
+  joinArgs = lib.optionals (extraDisks != [ ]) (
+    [
+      "-d"
+      "single"
+      "-m"
+      "raid1"
+    ]
+    ++ map (name: config.disko.devices.disk.${name}.content.partitions.scratch.device) extraDiskNames
+  );
 
   users = map (entry: entry.account) (
     lib.attrValues ((import ../lib/accounts.nix { inherit lib; }).onHost cluster host.id)
@@ -34,12 +62,15 @@ let
       {
         printf '%s\n' '# HELP fleet_local_storage_disk_present Whether the declared local storage disk is attached.'
         printf '%s\n' '# TYPE fleet_local_storage_disk_present gauge'
-        present=0
-        if [[ -b ${lib.escapeShellArg scratchDisk} ]]; then
-          present=1
-        fi
-        printf 'fleet_local_storage_disk_present{host="%s",disk="%s"} %s\n' \
-          ${lib.escapeShellArg host.id} ${lib.escapeShellArg (baseNameOf scratchDisk)} "$present"
+        disks=(${lib.escapeShellArgs ([ scratchDisk ] ++ extraDisks)})
+        for disk in "''${disks[@]}"; do
+          present=0
+          if [[ -b $disk ]]; then
+            present=1
+          fi
+          printf 'fleet_local_storage_disk_present{host="%s",disk="%s"} %s\n' \
+            ${lib.escapeShellArg host.id} "''${disk##*/}" "$present"
+        done
         printf '%s\n' '# HELP fleet_local_storage_mounted Whether a declared local storage path is mounted.'
         printf '%s\n' '# TYPE fleet_local_storage_mounted gauge'
         for path in ${lib.escapeShellArgs ([ "/scratch" ] ++ persistentTmpPaths)}; do
@@ -60,30 +91,33 @@ let
 in
 {
   config = lib.mkIf (scratchDisk != null) {
-    disko.devices.disk.scratch = {
-      type = "disk";
-      device = scratchDisk;
-      content = {
-        type = "gpt";
-        partitions.scratch = {
-          size = "100%";
-          content = {
-            type = "btrfs";
-            extraArgs = [
-              "-f"
-              "-L"
-              "scratch"
-            ];
-            subvolumes."/scratch" = {
-              mountpoint = "/scratch";
-              mountOptions = [
-                "compress=zstd:1"
-                "noatime"
-                "discard=async"
-                "nofail"
-                "x-systemd.device-timeout=10s"
-                "x-systemd.before=local-fs.target"
-              ];
+    disko.devices.disk = extraDiskDevices // {
+      scratch = {
+        type = "disk";
+        device = scratchDisk;
+        content = {
+          type = "gpt";
+          partitions.scratch = {
+            size = "100%";
+            content = {
+              type = "btrfs";
+              extraArgs = [
+                "-f"
+                "-L"
+                "scratch"
+              ]
+              ++ joinArgs;
+              subvolumes."/scratch" = {
+                mountpoint = "/scratch";
+                mountOptions = [
+                  "compress=zstd:1"
+                  "noatime"
+                  "discard=async"
+                  "nofail"
+                  "x-systemd.device-timeout=10s"
+                  "x-systemd.before=local-fs.target"
+                ];
+              };
             };
           };
         };
