@@ -31,7 +31,7 @@
   slurm-smaller-node-stays-out = import ./slurm-smaller-node-stays-out.nix { inherit pkgs; };
   origin-loader = import ./origin-loader.nix { inherit pkgs; };
   relocated-closure = import ./relocated-closure.nix { inherit pkgs; };
-  fleet-deploy-controller = import ./fleet-deploy-controller.nix { inherit pkgs self inputs; };
+  fleet-deploy-controller = import ./fleet-deploy-controller.nix { inherit pkgs self; };
   impermanence-contract = import ./impermanence-contract.nix {
     inherit pkgs self inputs;
   };

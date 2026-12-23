@@ -2,12 +2,10 @@
   config,
   pkgs,
   lib,
-  host ? null,
   ...
 }:
 let
   cfg = config.services.transmission-cluster;
-  impermanenceEnabled = host != null && (host.impermanence.enable or false);
 in
 {
   options.services.transmission-cluster = {
@@ -52,15 +50,13 @@ in
       };
     };
 
-    environment.persistence = lib.mkIf impermanenceEnabled {
-      "/persist/system".directories = [
-        {
-          directory = "/var/lib/transmission";
-          user = "transmission";
-          group = "transmission";
-          mode = "0750";
-        }
-      ];
-    };
+    system.impermanence.persistentDirs = [
+      {
+        directory = "/var/lib/transmission";
+        user = "transmission";
+        group = "transmission";
+        mode = "0750";
+      }
+    ];
   };
 }

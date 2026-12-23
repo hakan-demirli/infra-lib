@@ -11,7 +11,6 @@ let
   authKeyDefault = (hostLabels.tailscale_auth_key or "true") == "true";
   exitNodeDefault = host != null && (host.tailnet_exit_node or false);
   peerRelay = if host == null then null else (host.tailnet_peer_relay or null);
-  impermanenceEnabled = host != null && (host.impermanence.enable or false);
   inherit (cfg) authKeyFile;
   authKeyParameters = lib.pipe cfg.authKeyParameters [
     (lib.filterAttrs (_: value: value != null))
@@ -111,11 +110,7 @@ in
       networkmanager.dns = "systemd-resolved";
     };
 
-    environment.persistence = lib.mkIf impermanenceEnabled {
-      "/persist/system".directories = [
-        "/var/lib/tailscale"
-      ];
-    };
+    system.impermanence.persistentDirs = [ "/var/lib/tailscale" ];
 
     systemd.services.tailscaled-autoconnect = lib.mkMerge [
       {

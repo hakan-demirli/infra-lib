@@ -3,13 +3,11 @@
   lib,
   pkgs,
   cluster,
-  host ? null,
   ...
 }:
 let
   inherit (lib) elem;
   cfg = config.services.cluster-victoriametrics;
-  impermanenceEnabled = host != null && (host.impermanence.enable or false);
 
   exporterPortMap = import ../lib/exporter-ports.nix;
   ports = import ../lib/fleet-ports.nix;
@@ -245,16 +243,14 @@ in
       Group = "victoriametrics";
     };
 
-    environment.persistence = lib.mkIf impermanenceEnabled {
-      "/persist/system".directories = [
-        {
-          directory = cfg.dataDir;
-          user = "victoriametrics";
-          group = "victoriametrics";
-          mode = "0700";
-        }
-      ];
-    };
+    system.impermanence.persistentDirs = [
+      {
+        directory = cfg.dataDir;
+        user = "victoriametrics";
+        group = "victoriametrics";
+        mode = "0700";
+      }
+    ];
 
     cluster.firewall.tailnetOnlyTCPPorts = [ cfg.listenPort ];
   };

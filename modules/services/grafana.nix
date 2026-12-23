@@ -2,13 +2,11 @@
   config,
   lib,
   pkgs,
-  host ? null,
   ...
 }:
 let
   cfg = config.services.cluster-grafana;
   vm = config.services.cluster-victoriametrics;
-  impermanenceEnabled = host != null && (host.impermanence.enable or false);
 in
 {
   imports = [ ../common/tailnet-only-ports.nix ];
@@ -83,16 +81,14 @@ in
       };
     };
 
-    environment.persistence = lib.mkIf impermanenceEnabled {
-      "/persist/system".directories = [
-        {
-          directory = "/var/lib/grafana";
-          user = "grafana";
-          group = "grafana";
-          mode = "0700";
-        }
-      ];
-    };
+    system.impermanence.persistentDirs = [
+      {
+        directory = "/var/lib/grafana";
+        user = "grafana";
+        group = "grafana";
+        mode = "0700";
+      }
+    ];
 
     cluster.firewall.tailnetOnlyTCPPorts = [ cfg.listenPort ];
   };

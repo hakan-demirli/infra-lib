@@ -1,11 +1,5 @@
-{
-  config,
-  lib,
-  host ? null,
-  ...
-}:
+{ config, lib, ... }:
 let
-  impermanenceEnabled = host != null && (host.impermanence.enable or false);
   rootIsBtrfs = (config.fileSystems."/".fsType or "") == "btrfs";
   anyBtrfs = lib.any (fs: fs.fsType == "btrfs") (lib.attrValues config.fileSystems);
 in
@@ -22,7 +16,7 @@ in
 
       systemd.services."btrfs-scrub@".unitConfig.ConditionACPower = true;
 
-      system.impermanence.persistentDirs = lib.mkIf impermanenceEnabled [ "/var/lib/btrfs" ];
+      system.impermanence.persistentDirs = [ "/var/lib/btrfs" ];
     })
 
     # Data block groups fill all device space, so metadata cannot grow and writes fail

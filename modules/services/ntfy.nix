@@ -1,11 +1,4 @@
-{
-  lib,
-  host ? null,
-  ...
-}:
-let
-  impermanenceEnabled = host != null && (host.impermanence.enable or false);
-in
+{ lib, ... }:
 {
   services.ntfy-sh = {
     enable = true;
@@ -30,14 +23,12 @@ in
   };
   users.groups.ntfy-sh = { };
 
-  environment.persistence = lib.mkIf impermanenceEnabled {
-    "/persist/system".directories = [
-      {
-        directory = "/var/lib/ntfy-sh";
-        user = "ntfy-sh";
-        group = "ntfy-sh";
-        mode = "0700";
-      }
-    ];
-  };
+  system.impermanence.persistentDirs = [
+    {
+      directory = "/var/lib/ntfy-sh";
+      user = "ntfy-sh";
+      group = "ntfy-sh";
+      mode = "0700";
+    }
+  ];
 }

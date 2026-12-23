@@ -1,8 +1,4 @@
-{
-  pkgs,
-  self,
-  inputs,
-}:
+{ pkgs, self }:
 let
   inherit (pkgs.stdenv.hostPlatform) system;
   repo = "/var/lib/fleet-repo";
@@ -59,13 +55,12 @@ pkgs.testers.runNixOSTest {
 
   nodes.controller = {
     imports = [
-      inputs.impermanence.nixosModules.impermanence
+      (self + "/modules/system/persistent-dirs.nix")
       (self + "/modules/services/fleet-deploy-controller.nix")
     ];
     _module.args.host = {
       id = "controller";
       deploy.controller = true;
-      impermanence.enable = false;
     };
 
     services.fleet-deploy-controller = {

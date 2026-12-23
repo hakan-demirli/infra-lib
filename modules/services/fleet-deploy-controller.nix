@@ -11,7 +11,6 @@ let
   stateDirectory = "/var/lib/fleet-deploy";
   metricsDirectory = "/var/lib/prometheus-node-exporter-textfiles";
   historyLength = 1000;
-  impermanenceEnabled = host.impermanence.enable or false;
   tailnetInterface = config.services.tailscale.interfaceName;
 
   gate = pkgs.writeText "fleet-deploy-gate.jq" ''
@@ -394,16 +393,14 @@ in
       root = "${stateDirectory}/public";
     };
 
-    environment.persistence = lib.mkIf impermanenceEnabled {
-      "/persist/system".directories = [
-        {
-          directory = stateDirectory;
-          user = "fleet-deploy";
-          group = "fleet-deploy";
-          mode = "0755";
-        }
-      ];
-    };
+    system.impermanence.persistentDirs = [
+      {
+        directory = stateDirectory;
+        user = "fleet-deploy";
+        group = "fleet-deploy";
+        mode = "0755";
+      }
+    ];
 
     networking.firewall.interfaces.${tailnetInterface}.allowedTCPPorts = [ cfg.listenPort ];
   };

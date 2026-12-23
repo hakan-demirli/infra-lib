@@ -1,12 +1,4 @@
-{
-  lib,
-  pkgs,
-  host ? null,
-  ...
-}:
-let
-  impermanenceEnabled = host != null && (host.impermanence.enable or false);
-in
+{ pkgs, ... }:
 {
   programs.singularity = {
     enable = true;
@@ -16,11 +8,5 @@ in
 
   users.groups.apptainer = { };
 
-  environment.persistence = lib.mkIf impermanenceEnabled {
-    "/persist/system" = {
-      directories = [
-        "/var/lib/apptainer"
-      ];
-    };
-  };
+  system.impermanence.persistentDirs = [ "/var/lib/apptainer" ];
 }

@@ -2,13 +2,11 @@
   config,
   lib,
   pkgs,
-  host ? null,
   ...
 }:
 let
   cfg = config.services.cluster-forgejo;
   forgejo = config.services.forgejo;
-  impermanenceEnabled = host != null && (host.impermanence.enable or false);
 
   # The project API of forgejo/forgejo#13714, which no Forgejo release has yet.
   # Its tests expect the Go 1.27 toolchain that the branch pins.
@@ -258,15 +256,13 @@ in
         };
       };
 
-      environment.persistence = lib.mkIf impermanenceEnabled {
-        "/persist/system".directories = [
-          {
-            directory = forgejo.stateDir;
-            inherit (forgejo) user group;
-            mode = "0750";
-          }
-        ];
-      };
+      system.impermanence.persistentDirs = [
+        {
+          directory = forgejo.stateDir;
+          inherit (forgejo) user group;
+          mode = "0750";
+        }
+      ];
     }
 
     (lib.mkIf useSops {

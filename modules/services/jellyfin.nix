@@ -1,12 +1,4 @@
-{
-  lib,
-  host ? null,
-  ...
-}:
-let
-  impermanenceEnabled = host != null && (host.impermanence.enable or false);
-in
-{
+_: {
   imports = [ ../common/tailnet-only-ports.nix ];
 
   services.jellyfin.enable = true;
@@ -16,14 +8,12 @@ in
     8920
   ];
 
-  environment.persistence = lib.mkIf impermanenceEnabled {
-    "/persist/system".directories = [
-      {
-        directory = "/var/lib/jellyfin";
-        user = "jellyfin";
-        group = "jellyfin";
-        mode = "0700";
-      }
-    ];
-  };
+  system.impermanence.persistentDirs = [
+    {
+      directory = "/var/lib/jellyfin";
+      user = "jellyfin";
+      group = "jellyfin";
+      mode = "0700";
+    }
+  ];
 }

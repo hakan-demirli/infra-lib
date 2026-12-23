@@ -2,13 +2,11 @@
   config,
   lib,
   pkgs,
-  host ? null,
   ...
 }:
 let
   cfg = config.services.cluster-alertmanager;
   inherit (cfg) channels;
-  impermanenceEnabled = host != null && (host.impermanence.enable or false);
 
   notificationTemplate = pkgs.writeText "cluster-alertmanager.tmpl" ''
     {{ define "cluster.title" -}}
@@ -481,15 +479,13 @@ in
       after = [ "alertmanager-ntfy.service" ];
     };
 
-    environment.persistence = lib.mkIf impermanenceEnabled {
-      "/persist/system".directories = [
-        {
-          directory = "/var/lib/alertmanager";
-          user = "alertmanager";
-          group = "alertmanager";
-          mode = "0700";
-        }
-      ];
-    };
+    system.impermanence.persistentDirs = [
+      {
+        directory = "/var/lib/alertmanager";
+        user = "alertmanager";
+        group = "alertmanager";
+        mode = "0700";
+      }
+    ];
   };
 }

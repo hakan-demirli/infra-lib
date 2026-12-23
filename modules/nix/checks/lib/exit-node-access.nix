@@ -22,8 +22,8 @@ let
     { ... }:
     {
       imports = [
-        inputs.impermanence.nixosModules.impermanence
         inputs.sops-nix.nixosModules.sops
+        (self + "/modules/system/persistent-dirs.nix")
         (self + "/modules/services/tailscale.nix")
       ];
       _module.args.host = host;

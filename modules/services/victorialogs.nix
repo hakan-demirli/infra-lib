@@ -1,13 +1,7 @@
-{
-  config,
-  lib,
-  host ? null,
-  ...
-}:
+{ config, lib, ... }:
 let
   cfg = config.services.cluster-victorialogs;
   ports = import ../lib/fleet-ports.nix;
-  impermanenceEnabled = host != null && (host.impermanence.enable or false);
 in
 {
   imports = [ ../common/tailnet-only-ports.nix ];
@@ -54,16 +48,14 @@ in
       Group = "victorialogs";
     };
 
-    environment.persistence = lib.mkIf impermanenceEnabled {
-      "/persist/system".directories = [
-        {
-          directory = "/var/lib/victorialogs";
-          user = "victorialogs";
-          group = "victorialogs";
-          mode = "0700";
-        }
-      ];
-    };
+    system.impermanence.persistentDirs = [
+      {
+        directory = "/var/lib/victorialogs";
+        user = "victorialogs";
+        group = "victorialogs";
+        mode = "0700";
+      }
+    ];
 
     cluster.firewall.tailnetOnlyTCPPorts = [ cfg.listenPort ];
   };
