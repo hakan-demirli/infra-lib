@@ -2,6 +2,7 @@
 let
   flakeModules = {
     dendritic-tools = ../flake/dendritic-tools.nix;
+    formatter = ../flake/formatter.nix;
   };
 in
 {
