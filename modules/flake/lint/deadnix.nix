@@ -1,4 +1,8 @@
-_: {
+{ config, lib, ... }:
+let
+  cfg = config.lint;
+in
+{
   perSystem =
     { pkgs, ... }:
     {
@@ -6,10 +10,11 @@ _: {
         pkgs.runCommand "deadnix"
           {
             nativeBuildInputs = [ pkgs.deadnix ];
-            src = pkgs.lib.fileset.toSource {
-              root = ../../../..;
-              fileset = pkgs.lib.fileset.fileFilter (file: file.hasExt "nix") ../../../..;
+            src = lib.fileset.toSource {
+              inherit (cfg) root;
+              fileset = lib.fileset.fileFilter (file: file.hasExt "nix") cfg.root;
             };
+            passthru.ciScope = cfg.ciScope;
           }
           ''
             cp -r $src ./src

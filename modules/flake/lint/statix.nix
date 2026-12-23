@@ -1,4 +1,8 @@
-_: {
+{ config, lib, ... }:
+let
+  cfg = config.lint;
+in
+{
   perSystem =
     { pkgs, ... }:
     {
@@ -6,12 +10,11 @@ _: {
         pkgs.runCommand "statix"
           {
             nativeBuildInputs = [ pkgs.statix ];
-            src = pkgs.lib.fileset.toSource {
-              root = ../../../..;
-              fileset = pkgs.lib.fileset.fileFilter (
-                file: file.hasExt "nix" || file.name == "statix.toml"
-              ) ../../../..;
+            src = lib.fileset.toSource {
+              inherit (cfg) root;
+              fileset = lib.fileset.fileFilter (file: file.hasExt "nix" || file.name == "statix.toml") cfg.root;
             };
+            passthru.ciScope = cfg.ciScope;
           }
           ''
             cp -r $src ./src
