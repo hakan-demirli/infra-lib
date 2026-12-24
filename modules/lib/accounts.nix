@@ -54,7 +54,26 @@ let
         root_capable = tierGrantsRoot tier account.groups;
       }
     ) (lib.groupBy (grant: grant.user) grants);
+
+  ownerOf =
+    cluster: host:
+    let
+      id = host.ownership.owner;
+    in
+    if id == null then
+      throw "accounts: host '${host.id}' has no ownership.owner"
+    else if !(cluster.users ? ${id}) then
+      throw "accounts: host '${host.id}' owner '${id}' is not an inventory user"
+    else if cluster.users.${id}.system_account == null then
+      throw "accounts: host '${host.id}' owner '${id}' has no system account"
+    else
+      cluster.users.${id}.system_account;
 in
 {
-  inherit rootEquivalentGroups tierGrantsRoot onHost;
+  inherit
+    rootEquivalentGroups
+    tierGrantsRoot
+    onHost
+    ownerOf
+    ;
 }

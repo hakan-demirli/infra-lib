@@ -139,10 +139,13 @@ let
       else
         throw "mkHost: host '${host.id}' declares labels.nixos_hardware='${quirk}' but nixos-hardware has no such path (${toString p}).";
 
+  accounts = import ./accounts.nix { inherit lib; };
+
   specialArgsFor = host: {
     inherit inputs self host;
     cluster = inventory;
     hostName = host.id;
+    owner = accounts.ownerOf inventory host;
   };
 
   sharedHostFacts = [

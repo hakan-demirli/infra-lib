@@ -92,6 +92,14 @@ let
 
   onHost = accounts.onHost cluster "host";
 
+  ownerOf =
+    owner:
+    builtins.tryEval
+      (accounts.ownerOf cluster {
+        id = "host";
+        ownership = { inherit owner; };
+      }).username;
+
   checks = {
     only-materialised-accounts-remain =
       lib.attrNames onHost == [
@@ -118,6 +126,14 @@ let
     sudo-rule-is-sudo-and-root = onHost.rule.sudo_capable && onHost.rule.root_capable;
     unprivileged-tier-has-no-privilege = !onHost.worker.sudo_capable && !onHost.worker.root_capable;
     missing-host-has-no-accounts = accounts.onHost cluster "other-host" == { };
+    owner-is-the-system-account-of-the-owner =
+      ownerOf "admin" == {
+        success = true;
+        value = "admin";
+      };
+    host-without-owner-has-no-owner-account = !(ownerOf null).success;
+    owner-outside-the-inventory-has-no-account = !(ownerOf "unknown").success;
+    owner-without-system-account-has-no-account = !(ownerOf "service").success;
   };
 
   failures = lib.attrNames (lib.filterAttrs (_: passed: !passed) checks);
