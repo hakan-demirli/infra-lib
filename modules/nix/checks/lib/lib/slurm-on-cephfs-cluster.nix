@@ -1,6 +1,7 @@
 { pkgs, lib }:
 let
   ceph = import ./ceph-cluster.nix { inherit pkgs lib; };
+  inherit (import ../lib.nix { inherit pkgs; }) testMungeKey;
 
   cfgSlurm = {
     masterHostname = "storage-c";
@@ -89,7 +90,10 @@ let
   slurmAdditions =
     { hostName }:
     {
-      imports = [ ../../../../services/slurm.nix ];
+      imports = [
+        ../../../../services/slurm.nix
+        testMungeKey
+      ];
       _module.args = {
         host = slurmInventory.hosts.${hostName};
         cluster = slurmInventory;
@@ -97,7 +101,6 @@ let
       services = {
         slurm-cluster = {
           enable = true;
-          allowInsecureTestKey = true;
           adoptSshSessions = false;
         };
         timesyncd.enable = lib.mkForce false;

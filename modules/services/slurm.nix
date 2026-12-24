@@ -64,9 +64,6 @@ let
     maxTime = partition.max_time;
   }) partitionSpecs;
 
-  fallbackMungeKey = "INSECURE-TEST-KEY-NOT-FOR-PRODUCTION-cluster-config-vm-fallback-${
-    lib.concatStrings (lib.genList (_: "X") 64)
-  }";
   nodeLine =
     node:
     lib.concatStringsSep " " (
@@ -216,18 +213,13 @@ in
         (which doesn't run user jobs).
       '';
     };
-    allowInsecureTestKey = lib.mkOption {
-      type = lib.types.bool;
-      default = false;
-      description = "Allow the deterministic MUNGE key in isolated tests only.";
-    };
   };
 
   config = lib.mkMerge [
     {
       assertions = [
         {
-          assertion = cfg.enable || (cfg.adoptSshSessions == !isMaster && !cfg.allowInsecureTestKey);
+          assertion = cfg.enable || cfg.adoptSshSessions == !isMaster;
           message = "services.slurm-cluster payload is configured while enable=false.";
         }
       ];
@@ -268,12 +260,12 @@ in
           message = "services.slurm-cluster inventory requires exactly one default partition";
         }
         {
-          assertion = hasMungeSecret || cfg.allowInsecureTestKey;
-          message = "services.slurm-cluster requires sops.secrets.munge-key; the deterministic key is test-only.";
+          assertion = hasMungeSecret || (config.environment.etc."munge/munge.key".enable or false);
+          message = "services.slurm-cluster requires a MUNGE key: sops.secrets.munge-key, or /etc/munge/munge.key in a test.";
         }
         {
           assertion = host == null || (host.state or null) != "provisioned" || hasMungeSecret;
-          message = "services.slurm-cluster forbids the insecure test MUNGE key on provisioned hosts.";
+          message = "services.slurm-cluster takes the MUNGE key of a provisioned host from sops.secrets.munge-key only.";
         }
       ];
 
@@ -385,13 +377,6 @@ in
           Restart = "on-failure";
           RestartSec = "10s";
         };
-      };
-
-      environment.etc."munge/munge.key" = lib.mkIf (!hasMungeSecret && cfg.allowInsecureTestKey) {
-        text = fallbackMungeKey;
-        mode = "0400";
-        user = "munge";
-        group = "munge";
       };
 
       users.users.slurm = {

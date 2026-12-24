@@ -73,13 +73,15 @@ let
       cluster = inventory;
     };
   slurmNode = name: {
-    imports = [ (slurm name) ];
+    imports = [
+      (slurm name)
+      testlib.testMungeKey
+    ];
 
     networking.firewall.enable = lib.mkForce false;
     services = {
       slurm-cluster = {
         enable = true;
-        allowInsecureTestKey = true;
         adoptSshSessions = false;
       };
       timesyncd.enable = lib.mkForce false;

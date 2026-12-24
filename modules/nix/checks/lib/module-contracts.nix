@@ -464,8 +464,8 @@ let
       };
     };
   };
-  slurmOn =
-    name:
+  slurmWith =
+    key: name:
     (inputs.nixpkgs.lib.nixosSystem {
       inherit system;
       specialArgs = {
@@ -477,13 +477,13 @@ let
         {
           boot.isContainer = true;
           system.stateVersion = "26.05";
-          services.slurm-cluster = {
-            enable = true;
-            allowInsecureTestKey = true;
-          };
+          services.slurm-cluster.enable = true;
         }
+        key
       ];
     }).config;
+  slurmOn = slurmWith { environment.etc."munge/munge.key".text = "test"; };
+  slurmWithoutKey = slurmWith { } "controller";
   slurmController = slurmOn "controller";
   slurmNode = slurmOn "hybrid";
   inherit (slurmController.services) slurm;
@@ -785,6 +785,9 @@ let
         };
       }
     );
+    slurm-requires-a-munge-key =
+      hasFailure "requires a MUNGE key" slurmWithoutKey
+      && !hasFailure "requires a MUNGE key" slurmController;
     slurm-metrics-disabled-payload = hasFailure "requires enable=true" (
       evalModule "/modules/services/slurm-metrics.nix" {
         services.cluster-slurm-metrics.listenPort = 9999;

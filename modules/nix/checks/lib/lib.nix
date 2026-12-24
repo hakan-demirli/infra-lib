@@ -4,6 +4,13 @@ let
   headscalePolicy = import ../../../lib/headscale-policy.nix { inherit lib; };
 in
 rec {
+  testMungeKey.environment.etc."munge/munge.key" = {
+    text = "INSECURE-TEST-KEY-NOT-FOR-PRODUCTION-${lib.concatStrings (lib.genList (_: "X") 64)}";
+    mode = "0400";
+    user = "munge";
+    group = "munge";
+  };
+
   headscaleIp = "192.168.1.1";
 
   tlsCert = pkgs.runCommand "selfSignedCerts" { buildInputs = [ pkgs.openssl ]; } ''
@@ -223,7 +230,10 @@ rec {
       };
     in
     {
-      imports = [ ../../../services/slurm.nix ];
+      imports = [
+        ../../../services/slurm.nix
+        testMungeKey
+      ];
       _module.args = {
         host = inventory.hosts.${hostName};
         cluster = inventory;
@@ -231,10 +241,7 @@ rec {
       networking.hostName = lib.mkForce hostName;
       networking.firewall.enable = lib.mkForce false;
       services = {
-        slurm-cluster = {
-          enable = true;
-          allowInsecureTestKey = true;
-        };
+        slurm-cluster.enable = true;
         timesyncd.enable = lib.mkForce false;
         openssh.enable = true;
       };
@@ -256,7 +263,10 @@ rec {
       inventory = mkSlurmInventory { inherit masterHostname clusterNodes; };
     in
     {
-      imports = [ ../../../services/slurm.nix ];
+      imports = [
+        ../../../services/slurm.nix
+        testMungeKey
+      ];
       _module.args = {
         host = inventory.hosts.${hostName};
         cluster = inventory;
@@ -266,7 +276,6 @@ rec {
       services = {
         slurm-cluster = {
           enable = true;
-          allowInsecureTestKey = true;
           adoptSshSessions = adopt;
         };
         timesyncd.enable = lib.mkForce false;
@@ -304,7 +313,10 @@ rec {
       };
     in
     {
-      imports = [ ../../../services/slurm-client.nix ];
+      imports = [
+        ../../../services/slurm-client.nix
+        testMungeKey
+      ];
       _module.args = {
         host = inventory.hosts.${hostName};
         cluster = inventory;
@@ -315,10 +327,7 @@ rec {
         extraHosts = clusterHosts;
       };
       services = {
-        slurm-client = {
-          enable = true;
-          allowInsecureTestKey = true;
-        };
+        slurm-client.enable = true;
         timesyncd.enable = lib.mkForce false;
         openssh.enable = true;
       };

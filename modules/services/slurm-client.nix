@@ -20,9 +20,6 @@ let
     else
       lib.unique (lib.concatMap (partition: partition.nodes) (lib.attrValues scheduler.partitions));
   masterHostname = if controllers == [ ] then "" else lib.head controllers;
-  fallbackMungeKey = "INSECURE-TEST-KEY-NOT-FOR-PRODUCTION-cluster-config-vm-fallback-${
-    lib.concatStrings (lib.genList (_: "X") 64)
-  }";
 in
 {
   imports = [ ./munge-sops.nix ];
@@ -32,11 +29,6 @@ in
       type = lib.types.bool;
       default = false;
       description = "Enable SLURM client-only (submit jobs, no execution)";
-    };
-    allowInsecureTestKey = lib.mkOption {
-      type = lib.types.bool;
-      default = false;
-      description = "Allow the deterministic MUNGE key in isolated tests only.";
     };
   };
 
@@ -55,12 +47,12 @@ in
         message = "services.slurm-client is submit-only and cannot be used on an inventory controller or partition node";
       }
       {
-        assertion = hasMungeSecret || cfg.allowInsecureTestKey;
-        message = "services.slurm-client requires sops.secrets.munge-key; the deterministic key is test-only.";
+        assertion = hasMungeSecret || (config.environment.etc."munge/munge.key".enable or false);
+        message = "services.slurm-client requires a MUNGE key: sops.secrets.munge-key, or /etc/munge/munge.key in a test.";
       }
       {
         assertion = host == null || (host.state or null) != "provisioned" || hasMungeSecret;
-        message = "services.slurm-client forbids the insecure test MUNGE key on provisioned hosts.";
+        message = "services.slurm-client takes the MUNGE key of a provisioned host from sops.secrets.munge-key only.";
       }
     ];
 
@@ -82,13 +74,6 @@ in
           AccountingStoragePort=${toString ports.accounting}
         '';
       };
-    };
-
-    environment.etc."munge/munge.key" = lib.mkIf (!hasMungeSecret && cfg.allowInsecureTestKey) {
-      text = fallbackMungeKey;
-      mode = "0400";
-      user = "munge";
-      group = "munge";
     };
 
     users.users.slurm = {
