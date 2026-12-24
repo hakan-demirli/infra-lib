@@ -47,6 +47,7 @@ in
     {
       pkgs,
       bootstrapAge ? [ ],
+      systemHosts ? attrNames hosts,
     }:
     let
       perHost = mapAttrsToList (_: h: {
@@ -62,26 +63,19 @@ in
       perCluster = mapAttrsToList (cid: _: {
         path_regex = "^secrets/clusters/${cid}\\.yml$";
         age = fleetAdminAge ++ concatLists (map machineAge (inventory.hostsByCluster.${cid} or [ ]));
-      }) clusters;
+      }) (filterAttrs (_: c: c.secret_paths != { }) clusters);
 
-      cluster = {
-        path_regex = "^secrets/cluster\\.yml$";
-        age = fleetAdminAge;
-      };
-
+      unknownSystemHosts = filter (id: !(hosts ? ${id})) systemHosts;
       system = {
         path_regex = "^secrets/system\\.yaml$";
-        age = fleetAdminAge ++ bootstrapAge ++ concatLists (mapAttrsToList (id: _: machineAge id) hosts);
+        age =
+          throwIf (unknownSystemHosts != [ ])
+            "sopsYaml: systemHosts names hosts that the inventory does not have: ${concatStringsSep ", " unknownSystemHosts}"
+            (fleetAdminAge ++ bootstrapAge ++ concatMap machineAge systemHosts);
       };
 
       yaml = builtins.toJSON {
-        creation_rules = [
-          cluster
-          system
-        ]
-        ++ perCluster
-        ++ perHost
-        ++ perDeploymentRole;
+        creation_rules = [ system ] ++ perCluster ++ perHost ++ perDeploymentRole;
       };
     in
     pkgs.runCommand "sops-yaml"
