@@ -74,15 +74,15 @@ let
   serviceMetrics = {
     harmonia = {
       module = "infra:services/harmonia";
-      port = 5101;
+      port = ports.nixCache;
     };
     victorialogs = {
       module = "infra:services/victorialogs";
-      port = 9428;
+      port = ports.logs;
     };
     victoriametrics = {
       module = "infra:services/victoriametrics";
-      port = 8428;
+      port = ports.metricsQuery;
     };
   };
   runsModule =

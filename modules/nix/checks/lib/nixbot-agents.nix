@@ -1,6 +1,6 @@
 { pkgs, inputs }:
 let
-  source = import ../../../lib/nixbot-source.nix { inherit (inputs) nixbot; } pkgs;
+  source = (import ../../../lib/nixbot-source.nix { inherit (inputs) nixbot; }).source pkgs;
 in
 import "${source}/checks/nixbot-agents.nix" {
   inherit pkgs;

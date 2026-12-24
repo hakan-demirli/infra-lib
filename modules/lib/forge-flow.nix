@@ -6,7 +6,7 @@
   update,
 }:
 let
-  source = import ./nixbot-source.nix { inherit nixbot; } pkgs;
+  source = (import ./nixbot-source.nix { inherit nixbot; }).source pkgs;
   effects = import "${source}/herculesCI/effects-lib.nix" { inherit pkgs; };
 
   # automatic merges the lock update once its checks pass; manual leaves it for review.
