@@ -124,6 +124,7 @@ pkgs.testers.runNixOSTest {
     _module.args = {
       inherit host;
       cluster = clusterWithUsernames;
+      owner = clusterWithUsernames.users.alice.system_account;
     };
 
     fileSystems."/persist" = {

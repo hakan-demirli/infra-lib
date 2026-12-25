@@ -2,17 +2,11 @@
   config,
   lib,
   pkgs,
-  host ? null,
-  cluster ? null,
+  owner,
   ...
 }:
 let
   cfg = config.services.reverse-ssh-client;
-  ownerId = if host == null then null else (host.ownership.owner or null);
-  ownerUser = if ownerId == null || cluster == null then null else (cluster.users.${ownerId} or null);
-  primaryAccount = if ownerUser == null then null else ownerUser.system_account;
-  defaultUsername =
-    if primaryAccount == null then "REVERSE_SSH_USER_UNSET" else primaryAccount.username;
 in
 {
   options.services.reverse-ssh-client = {
@@ -23,7 +17,8 @@ in
     };
     username = lib.mkOption {
       type = lib.types.str;
-      default = defaultUsername;
+      default = owner.username;
+      defaultText = lib.literalMD "the system account of the host owner";
       description = "Username for autossh";
     };
     remoteHost = lib.mkOption {
@@ -90,8 +85,7 @@ in
           assertion =
             !cfg.enable
             || (
-              cfg.username != "REVERSE_SSH_USER_UNSET"
-              && cfg.remoteHost != ""
+              cfg.remoteHost != ""
               && cfg.remotePort > 0
               && cfg.remotePort <= 65535
               && cfg.remoteUser != ""
@@ -99,7 +93,7 @@ in
               && cfg.localTargetPort <= 65535
               && cfg.privateKeyPath != ""
             );
-          message = "services.reverse-ssh-client requires inventory username, remote host/user/port, local port, and private key when enabled.";
+          message = "services.reverse-ssh-client requires remote host/user/port, local port, and private key when enabled.";
         }
       ];
     }

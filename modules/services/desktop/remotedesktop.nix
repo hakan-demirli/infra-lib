@@ -3,7 +3,7 @@
   lib,
   pkgs,
   host ? null,
-  cluster ? null,
+  owner,
   ...
 }:
 let
@@ -12,19 +12,14 @@ let
   headless = cfg.mode == "headless";
   fakeMonitor = cfg.connector != null;
 
-  owner = if host == null then null else (host.ownership.owner or null);
-  ownerUser = if owner == null || cluster == null then null else (cluster.users.${owner} or null);
-  primaryAccount = if ownerUser == null then null else ownerUser.system_account;
-  user = if primaryAccount == null then "REMOTEDESKTOP_USER_UNSET" else primaryAccount.username;
+  user = owner.username;
 
   hostImpermanence = if host == null then null else (host.impermanence or null);
   userManagedHome =
     hostImpermanence != null
     && (hostImpermanence.enable or false)
     && (hostImpermanence.home_mode or "persist-all") == "user-managed";
-  homeGate = lib.optional (
-    userManagedHome && primaryAccount != null
-  ) "home-storage-user@${toString primaryAccount.uid}.service";
+  homeGate = lib.optional userManagedHome "home-storage-user@${toString owner.uid}.service";
 
   cfg = config.services.remotedesktop;
 
