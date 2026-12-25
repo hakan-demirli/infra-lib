@@ -148,33 +148,6 @@ let
     owner = accounts.ownerOf inventory host;
   };
 
-  sharedHostFacts = [
-    "id"
-    "deployment_roles"
-    "topology_roles"
-    "hardware"
-    "location"
-    "ownership"
-    "lifecycle"
-    "asset"
-    "labels"
-    "cluster"
-  ];
-
-  linuxHostFacts = sharedHostFacts ++ [
-    "nics"
-    "bmc"
-    "disko"
-    "ceph"
-    "local_storage"
-    "boot"
-    "impermanence"
-    "bgp"
-    "slurm_features"
-    "slurm_gres"
-    "slurm_weight"
-  ];
-
   linuxHostModules =
     host:
     mainboardModule host
@@ -193,7 +166,7 @@ let
         ++ linuxHostModules host
         ++ [
           {
-            cluster.host = getAttrs linuxHostFacts host;
+            cluster.host.id = host.id;
             system.configurationRevision = self.rev or self.dirtyRev or self.narHash or null;
           }
         ];
@@ -212,7 +185,7 @@ let
           ++ mainboardModule host
           ++ deploymentRoleModulesFor host
           ++ hostOverride host
-          ++ [ { cluster.host = getAttrs sharedHostFacts host; } ];
+          ++ [ { cluster.host.id = host.id; } ];
       };
 
   isNixosHost = h: h.hardware.os == "linux";

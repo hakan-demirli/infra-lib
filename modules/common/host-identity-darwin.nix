@@ -16,14 +16,15 @@ let
       ownerUser.system_account.username;
 in
 {
-  options.cluster.host = mkOption {
-    type = types.attrsOf types.anything;
-    default = { };
+  options.cluster.host.id = mkOption {
+    type = types.str;
+    default = "unknown";
+    description = "Inventory id of the host.";
   };
 
   config = mkMerge [
     {
-      networking.hostName = mkDefault (config.cluster.host.id or "unknown");
+      networking.hostName = mkDefault config.cluster.host.id;
       system.stateVersion = mkDefault 5;
     }
     (mkIf (ownerUsername != null) {

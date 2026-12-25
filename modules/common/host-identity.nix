@@ -1,14 +1,14 @@
 { lib, config, ... }:
 with lib;
 {
-  options.cluster.host = mkOption {
-    type = types.attrsOf types.anything;
-    description = "Structural copy of the inventory host record.";
-    default = { };
+  options.cluster.host.id = mkOption {
+    type = types.str;
+    default = "unknown";
+    description = "Inventory id of the host.";
   };
 
   config = {
-    networking.hostName = mkDefault (config.cluster.host.id or "unknown");
+    networking.hostName = mkDefault config.cluster.host.id;
     system.stateVersion = mkDefault "26.05";
 
     systemd.tmpfiles.rules = [ "d /etc/cluster 0755 root root -" ];
