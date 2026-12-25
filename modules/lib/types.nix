@@ -1049,37 +1049,7 @@ let
     };
   };
 
-  hostLabelFacts =
-    { config, ... }:
-    {
-      config = {
-        hibernation = mkDefault ((config.labels.hibernation or null) == "true");
-        remote_desktop = mkDefault (
-          {
-            "true" = "desktop";
-            headless = "headless";
-          }
-          .${config.labels.sunshine or ""} or null
-        );
-        tailnet_auth_key = mkDefault ((config.labels.tailscale_auth_key or "true") == "true");
-        deploy.cache_public_key = mkDefault (config.labels.nix_cache_public_key or null);
-        hardware = {
-          fingerprint_reader = mkDefault ((config.labels.fingerprint or null) == "true");
-          tablet_mode = mkDefault ((config.labels.tablet or null) == "true");
-          nixos_hardware = mkDefault (config.labels.nixos_hardware or null);
-          backlight = mkDefault (config.labels.backlight or null);
-          gpu_bus_ids = {
-            amd = mkDefault (config.labels.gpu_amd_bus_id or null);
-            intel = mkDefault (config.labels.gpu_intel_bus_id or null);
-            nvidia = mkDefault (config.labels.gpu_nvidia_bus_id or null);
-          };
-        };
-      };
-    };
-
   host = _: {
-    imports = [ hostLabelFacts ];
-
     options = {
       id = mkOption { type = hostId; };
       hostname = mkOption {

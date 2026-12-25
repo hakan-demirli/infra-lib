@@ -8,11 +8,6 @@
 }:
 let
   inventoryMode = if host == null then null else (host.remote_desktop or null);
-  legacyMode = {
-    "false" = "off";
-    "true" = "desktop";
-    headless = "headless";
-  };
   enableAny = cfg.mode != "off";
   headless = cfg.mode == "headless";
   fakeMonitor = cfg.connector != null;
@@ -70,27 +65,9 @@ in
         "desktop"
         "headless"
       ];
-      default =
-        if cfg.modeOverride != null then
-          legacyMode.${cfg.modeOverride}
-        else if inventoryMode != null then
-          inventoryMode
-        else
-          "off";
+      default = if inventoryMode == null then "off" else inventoryMode;
       defaultText = lib.literalMD "the inventory field `remote_desktop`, or `off`";
       description = "How the host streams with Sunshine: the session of its desktop, a headless session that starts on demand, or not at all.";
-    };
-
-    modeOverride = lib.mkOption {
-      type = lib.types.nullOr (
-        lib.types.enum [
-          "false"
-          "true"
-          "headless"
-        ]
-      );
-      default = null;
-      description = "Replaced by `services.remotedesktop.mode`.";
     };
 
     connector = lib.mkOption {

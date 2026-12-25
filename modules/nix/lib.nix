@@ -116,7 +116,6 @@ let
         site = h.location.site or null;
       };
       cluster = inventory.hostToCluster.${h.id} or null;
-      labels = h.labels or { };
       remoteDesktop = h.remote_desktop;
       inherit (h.hardware) backlight;
     }) inventory.hosts;

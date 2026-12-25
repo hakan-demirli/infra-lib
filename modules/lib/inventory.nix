@@ -489,6 +489,28 @@ let
       )
     ];
 
+  typedLabels = {
+    hibernation = "hibernation";
+    sunshine = "remote_desktop";
+    fingerprint = "hardware.fingerprint_reader";
+    tablet = "hardware.tablet_mode";
+    gpu_amd_bus_id = "hardware.gpu_bus_ids.amd";
+    gpu_intel_bus_id = "hardware.gpu_bus_ids.intel";
+    gpu_nvidia_bus_id = "hardware.gpu_bus_ids.nvidia";
+    nixos_hardware = "hardware.nixos_hardware";
+    backlight = "hardware.backlight";
+    disk_image = "disko.image";
+    tailscale_auth_key = "tailnet_auth_key";
+    nix_cache_public_key = "deploy.cache_public_key";
+    ssh_host_ed25519 = "keys.ssh";
+  };
+
+  hostTypedLabels =
+    h:
+    mapAttrsToList (label: field: "host '${h.id}' sets labels.${label}; set ${field} instead") (
+      intersectAttrs h.labels typedLabels
+    );
+
   hostInstallerContract =
     h:
     let
@@ -749,6 +771,12 @@ let
         hosts.${hid}.deploy.cache_public_key == null
       ) "deploy controller '${hid}' must set deploy.cache_public_key"
     ) deployControllers
+    ++ concatMap (
+      h:
+      optional (
+        h.deploy.cache_public_key != null && !h.deploy.controller
+      ) "host '${h.id}' sets deploy.cache_public_key but is not the deploy controller"
+    ) (attrValues hosts)
     ++ concatMap (
       hid:
       let
@@ -1415,6 +1443,7 @@ let
     (mapAttrsToList (_: hostGpuContract) hosts)
     (mapAttrsToList (_: hostDiskEncryptionContract) hosts)
     (mapAttrsToList (_: hostInstallerContract) hosts)
+    (mapAttrsToList (_: hostTypedLabels) hosts)
     (mapAttrsToList (_: hostLocalStorageContract) hosts)
     (mapAttrsToList (_: hostMonitoringContract) hosts)
     (mapAttrsToList (_: hostSlurmContract) hosts)

@@ -1053,6 +1053,37 @@ let
       };
     };
 
+    deploy-rejects-a-cache-key-outside-the-controller = {
+      desc = "only the deploy controller has a cache of the deployments";
+      expectFail = true;
+      files = {
+        "users/inventory-user.nix" = validUser "inventory-user";
+        "deployment-roles/compute-role.nix" = validDeploymentRole "compute-role";
+        "hosts/lab/h-controller.nix" = validHost "h-controller" controller;
+        "hosts/lab/h-other.nix" = validHost "h-other" ''deploy.cache_public_key = "test-cache-1:AAAA";'';
+      };
+    };
+
+    host-rejects-a-label-that-a-field-replaces = {
+      desc = "a fact with a typed field is not a label";
+      expectFail = true;
+      files = {
+        "users/inventory-user.nix" = validUser "inventory-user";
+        "deployment-roles/compute-role.nix" = validDeploymentRole "compute-role";
+        "hosts/lab/h-labelled.nix" = validHost "h-labelled" ''labels.hibernation = "true";'';
+      };
+    };
+
+    host-accepts-a-free-label = {
+      desc = "a label without a typed field loads";
+      expectFail = false;
+      files = {
+        "users/inventory-user.nix" = validUser "inventory-user";
+        "deployment-roles/compute-role.nix" = validDeploymentRole "compute-role";
+        "hosts/lab/h-labelled.nix" = validHost "h-labelled" ''labels.firmware_version = "1.2";'';
+      };
+    };
+
     deploy-rejects-a-controller-without-cache-key = {
       desc = "the deploy controller serves its cache, so it names the key of the cache";
       expectFail = true;
