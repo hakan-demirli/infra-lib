@@ -7,8 +7,7 @@
 }:
 let
   cfg = config.services.tailscale;
-  hostLabels = if host == null then { } else (host.labels or { });
-  authKeyDefault = (hostLabels.tailscale_auth_key or "true") == "true";
+  authKeyDefault = host == null || (host.tailnet_auth_key or true);
   exitNodeDefault = host != null && (host.tailnet_exit_node or false);
   peerRelay = if host == null then null else (host.tailnet_peer_relay or null);
   inherit (cfg) authKeyFile;
@@ -32,9 +31,8 @@ in
       default = authKeyDefault;
       description = ''
         Whether to use a sops-managed auth key for automatic registration.
-        Default is true unless overridden by host label
-        `tailscale_auth_key = "false"`. Auth keys that create tagged nodes
-        must carry their tags server-side.
+        Default follows the inventory host field `tailnet_auth_key`.
+        Auth keys that create tagged nodes must carry their tags server-side.
       '';
     };
     advertiseExitNode = lib.mkOption {

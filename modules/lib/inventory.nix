@@ -449,6 +449,28 @@ let
       ) "host '${h.id}' configures impermanence payload while impermanence.enable=false")
     ];
 
+  hostGpuContract =
+    h:
+    let
+      inherit (h.hardware) gpu gpu_bus_ids;
+      missing = names: filter (name: gpu_bus_ids.${name} == null) names;
+      required =
+        {
+          "amd+nvidia" = [
+            "amd"
+            "nvidia"
+          ];
+          "intel+nvidia" = [
+            "intel"
+            "nvidia"
+          ];
+        }
+        .${toString gpu} or [ ];
+    in
+    map (name: "host '${h.id}' has hardware.gpu=\"${gpu}\" but no hardware.gpu_bus_ids.${name}") (
+      missing required
+    );
+
   hostDiskEncryptionContract =
     h:
     let
@@ -462,7 +484,7 @@ let
       (optional (
         encrypted && d.layout == "zfs-single"
       ) "host '${h.id}' sets disko.encryption on zfs-single, which needs ZFS native encryption instead")
-      (optional (encrypted && (h.labels.hibernation or null) == "true" && d.layout != "btrfs-lvm")
+      (optional (encrypted && h.hibernation && d.layout != "btrfs-lvm")
         "host '${h.id}' hibernates with disko.encryption, which needs the swap inside the LUKS volume of btrfs-lvm"
       )
     ];
@@ -526,7 +548,7 @@ let
         !h.monitoring.enabled && h.monitoring.always_on
       ) "host '${h.id}' sets monitoring.always_on=true while monitoring.enabled=false")
       (optional (
-        (h.labels.hibernation or null) == "true" && h.monitoring.always_on
+        h.hibernation && h.monitoring.always_on
       ) "host '${h.id}' hibernates but sets monitoring.always_on=true")
     ];
 
@@ -723,6 +745,9 @@ let
       optional (
         !deployableHosts ? ${hid}
       ) "deploy controller '${hid}' must be a provisioned Linux tailnet host"
+      ++ optional (
+        hosts.${hid}.deploy.cache_public_key == null
+      ) "deploy controller '${hid}' must set deploy.cache_public_key"
     ) deployControllers
     ++ concatMap (
       hid:
@@ -1387,6 +1412,7 @@ let
     (mapAttrsToList (_: hostClusterPinRef) hosts)
     (mapAttrsToList (_: hostSshTrustRefs) hosts)
     (mapAttrsToList (_: hostImpermanenceContract) hosts)
+    (mapAttrsToList (_: hostGpuContract) hosts)
     (mapAttrsToList (_: hostDiskEncryptionContract) hosts)
     (mapAttrsToList (_: hostInstallerContract) hosts)
     (mapAttrsToList (_: hostLocalStorageContract) hosts)

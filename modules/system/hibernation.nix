@@ -5,8 +5,7 @@
   ...
 }:
 let
-  labels = if host == null then { } else (host.labels or { });
-  enable = (labels.hibernation or null) == "true";
+  enable = host != null && (host.hibernation or false);
 in
 {
   config = lib.mkIf enable {

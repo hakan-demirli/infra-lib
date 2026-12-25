@@ -13,6 +13,8 @@ let
   date = strMatching "^[0-9]{4}-[0-9]{2}-[0-9]{2}$";
   tailnetTag = strMatching "^tag:[a-z0-9][a-z0-9-]*$";
   diskById = strMatching "^/dev/disk/by-id/[^/]+$";
+  pciBusId = strMatching "^PCI:([0-9]+@)?[0-9]+:[0-9]+:[0-9]+$";
+  nixCachePublicKey = strMatching "^[^:[:space:]]+:[A-Za-z0-9+/]+={0,2}$";
 
   memberRole = enum [
     "admin"
@@ -509,6 +511,47 @@ let
         ]);
         default = null;
       };
+      gpu_bus_ids = mkOption {
+        type = submodule {
+          options = {
+            amd = mkOption {
+              type = nullOr pciBusId;
+              default = null;
+            };
+            intel = mkOption {
+              type = nullOr pciBusId;
+              default = null;
+            };
+            nvidia = mkOption {
+              type = nullOr pciBusId;
+              default = null;
+            };
+          };
+        };
+        default = { };
+        description = "PCI bus IDs of the GPUs of a hybrid system, in the form \"PCI:bus:device:function\". Find them with `lspci -k | grep -EA3 '3D|VGA'`.";
+      };
+      nixos_hardware = mkOption {
+        type = nullOr str;
+        default = null;
+        example = "framework/desktop/amd-ai-max-300-series";
+        description = "Profile of the host in nixos-hardware.";
+      };
+      backlight = mkOption {
+        type = nullOr str;
+        default = null;
+        example = "intel_backlight";
+        description = "Device of the built-in display in /sys/class/backlight.";
+      };
+      fingerprint_reader = mkOption {
+        type = bool;
+        default = false;
+      };
+      tablet_mode = mkOption {
+        type = bool;
+        default = false;
+        description = "The device folds into a tablet: it has an orientation sensor and needs an on-screen keyboard.";
+      };
       fpgas = mkOption {
         type = listOf anything;
         default = [ ];
@@ -569,6 +612,11 @@ let
         type = bool;
         default = false;
         description = "Generate an explicitly invoked destructive installer for this host.";
+      };
+      image = mkOption {
+        type = bool;
+        default = false;
+        description = "Generate a raw image of the disk, which another computer writes to it.";
       };
     };
   };
@@ -1001,7 +1049,37 @@ let
     };
   };
 
+  hostLabelFacts =
+    { config, ... }:
+    {
+      config = {
+        hibernation = mkDefault ((config.labels.hibernation or null) == "true");
+        remote_desktop = mkDefault (
+          {
+            "true" = "desktop";
+            headless = "headless";
+          }
+          .${config.labels.sunshine or ""} or null
+        );
+        tailnet_auth_key = mkDefault ((config.labels.tailscale_auth_key or "true") == "true");
+        deploy.cache_public_key = mkDefault (config.labels.nix_cache_public_key or null);
+        hardware = {
+          fingerprint_reader = mkDefault ((config.labels.fingerprint or null) == "true");
+          tablet_mode = mkDefault ((config.labels.tablet or null) == "true");
+          nixos_hardware = mkDefault (config.labels.nixos_hardware or null);
+          backlight = mkDefault (config.labels.backlight or null);
+          gpu_bus_ids = {
+            amd = mkDefault (config.labels.gpu_amd_bus_id or null);
+            intel = mkDefault (config.labels.gpu_intel_bus_id or null);
+            nvidia = mkDefault (config.labels.gpu_nvidia_bus_id or null);
+          };
+        };
+      };
+    };
+
   host = _: {
+    imports = [ hostLabelFacts ];
+
     options = {
       id = mkOption { type = hostId; };
       hostname = mkOption {
@@ -1081,6 +1159,19 @@ let
         type = attrsOf str;
         default = { };
       };
+      hibernation = mkOption {
+        type = bool;
+        default = false;
+        description = "Whether the host hibernates after a time in suspend.";
+      };
+      remote_desktop = mkOption {
+        type = nullOr (enum [
+          "desktop"
+          "headless"
+        ]);
+        default = null;
+        description = "How the host streams with Sunshine: the session of its desktop, or a headless session that starts on demand. Null: the host does not stream.";
+      };
       bgp = mkOption {
         type = nullOr bgp;
         default = null;
@@ -1115,6 +1206,11 @@ let
         type = nullOr hostRemoteExecutionWorker;
         default = null;
         description = "Runs a worker of the remote execution service of the host's cluster.";
+      };
+      tailnet_auth_key = mkOption {
+        type = bool;
+        default = true;
+        description = "Whether the host registers on the tailnet with the sops-managed auth key.";
       };
       tailnet_member = mkOption {
         type = bool;
@@ -1171,6 +1267,11 @@ let
               type = bool;
               default = false;
               description = "Builds, gates and serves the deployments of the whole fleet.";
+            };
+            cache_public_key = mkOption {
+              type = nullOr nixCachePublicKey;
+              default = null;
+              description = "Public key of the binary cache of the deploy controller.";
             };
             delivery = mkOption {
               type = enum [

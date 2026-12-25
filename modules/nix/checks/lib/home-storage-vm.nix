@@ -76,7 +76,7 @@ let
 
   host = {
     id = "home-storage-vm";
-    labels.sunshine = "headless";
+    remote_desktop = "headless";
     ownership.owner = "alice";
     impermanence = {
       enable = true;

@@ -7,11 +7,14 @@
   ...
 }:
 let
-  sunshineLabel = if host == null then "false" else (host.labels.sunshine or "false");
-  cfgMode = config.services.remotedesktop.modeOverride;
-  effectiveMode = if cfgMode != null then cfgMode else sunshineLabel;
-  enableAny = effectiveMode == "true" || effectiveMode == "headless";
-  headless = effectiveMode == "headless";
+  inventoryMode = if host == null then null else (host.remote_desktop or null);
+  legacyMode = {
+    "false" = "off";
+    "true" = "desktop";
+    headless = "headless";
+  };
+  enableAny = cfg.mode != "off";
+  headless = cfg.mode == "headless";
   fakeMonitor = cfg.connector != null;
 
   owner = if host == null then null else (host.ownership.owner or null);
@@ -61,6 +64,23 @@ let
 in
 {
   options.services.remotedesktop = {
+    mode = lib.mkOption {
+      type = lib.types.enum [
+        "off"
+        "desktop"
+        "headless"
+      ];
+      default =
+        if cfg.modeOverride != null then
+          legacyMode.${cfg.modeOverride}
+        else if inventoryMode != null then
+          inventoryMode
+        else
+          "off";
+      defaultText = lib.literalMD "the inventory field `remote_desktop`, or `off`";
+      description = "How the host streams with Sunshine: the session of its desktop, a headless session that starts on demand, or not at all.";
+    };
+
     modeOverride = lib.mkOption {
       type = lib.types.nullOr (
         lib.types.enum [
@@ -70,7 +90,7 @@ in
         ]
       );
       default = null;
-      description = "Overrides `host.labels.sunshine`.";
+      description = "Replaced by `services.remotedesktop.mode`.";
     };
 
     connector = lib.mkOption {

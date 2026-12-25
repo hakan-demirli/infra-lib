@@ -7,7 +7,7 @@
 let
   registration = if host == null then "nvram" else (host.boot.efi_registration or "nvram");
   grubEfi = config.boot.loader.grub.enable && config.boot.loader.grub.efiSupport;
-  hibernates = host != null && (host.labels.hibernation or null) == "true";
+  hibernates = host != null && (host.hibernation or false);
   bootHealthUnits =
     lib.optional config.services.openssh.enable "sshd.service"
     ++ lib.optional config.services.tailscale.enable "tailscaled.service";

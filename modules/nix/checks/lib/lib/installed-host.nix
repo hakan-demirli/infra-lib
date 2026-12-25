@@ -37,7 +37,7 @@ rec {
         persisted_paths = [ ];
         persisted_files = [ ];
       };
-      labels = lib.optionalAttrs hibernation { hibernation = "true"; };
+      inherit hibernation;
     };
 
   hostModules = [

@@ -5,8 +5,7 @@
   ...
 }:
 let
-  labels = if host == null then { } else (host.labels or { });
-  enable = (labels.fingerprint or null) == "true";
+  enable = host != null && (host.hardware.fingerprint_reader or false);
 in
 {
   config = lib.mkIf enable {

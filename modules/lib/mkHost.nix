@@ -124,12 +124,12 @@ let
   nixosHardwareModule =
     host:
     let
-      quirk = host.labels.nixos_hardware or null;
+      quirk = host.hardware.nixos_hardware;
     in
     if quirk == null then
       [ ]
     else if !(inputs ? nixos-hardware) then
-      throw "mkHost: host '${host.id}' declares labels.nixos_hardware='${quirk}' but inputs.nixos-hardware is not wired into the flake."
+      throw "mkHost: host '${host.id}' declares hardware.nixos_hardware='${quirk}' but inputs.nixos-hardware is not wired into the flake."
     else
       let
         p = inputs.nixos-hardware + "/${quirk}";
@@ -137,7 +137,7 @@ let
       if pathExists p then
         [ p ]
       else
-        throw "mkHost: host '${host.id}' declares labels.nixos_hardware='${quirk}' but nixos-hardware has no such path (${toString p}).";
+        throw "mkHost: host '${host.id}' declares hardware.nixos_hardware='${quirk}' but nixos-hardware has no such path (${toString p}).";
 
   accounts = import ./accounts.nix { inherit lib; };
 

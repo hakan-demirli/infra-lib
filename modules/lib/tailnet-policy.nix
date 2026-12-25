@@ -40,13 +40,7 @@ let
   isRetiredHost = h: h.state == "retired";
   isAdminClient = h: lib.elem "admin-client" (h.topology_roles or [ ]);
   isMonitoredHost = h: (h.monitoring.enabled or true) && !isRetiredHost h;
-  isRemoteDesktopHost =
-    h:
-    !isRetiredHost h
-    && lib.elem (h.labels.sunshine or "false") [
-      "true"
-      "headless"
-    ];
+  isRemoteDesktopHost = h: !isRetiredHost h && (h.remote_desktop or null) != null;
 
   baseOf =
     cid:

@@ -11,10 +11,10 @@ let
   hybridIntel = gpu == "intel+nvidia";
   hybrid = hybridAmd || hybridIntel;
 
-  labels = if host == null then { } else (host.labels or { });
-  amdBusId = labels.gpu_amd_bus_id or null;
-  intelBusId = labels.gpu_intel_bus_id or null;
-  nvidiaBusId = labels.gpu_nvidia_bus_id or null;
+  busIds = if host == null then { } else (host.hardware.gpu_bus_ids or { });
+  amdBusId = busIds.amd or null;
+  intelBusId = busIds.intel or null;
+  nvidiaBusId = busIds.nvidia or null;
 
   primeOffload =
     if hybridAmd then
@@ -79,21 +79,5 @@ in
         "nvidia_modeset"
       ];
     };
-
-    assertions = [
-      {
-        assertion = !hybridAmd || (amdBusId != null && nvidiaBusId != null);
-        message =
-          "host '${host.id}' has hardware.gpu=\"amd+nvidia\" but is missing "
-          + "labels.gpu_amd_bus_id and/or labels.gpu_nvidia_bus_id. "
-          + "Find them with `lspci -k | grep -EA3 '3D|VGA'`; format \"PCI:b:d:f\".";
-      }
-      {
-        assertion = !hybridIntel || (intelBusId != null && nvidiaBusId != null);
-        message =
-          "host '${host.id}' has hardware.gpu=\"intel+nvidia\" but is missing "
-          + "labels.gpu_intel_bus_id and/or labels.gpu_nvidia_bus_id.";
-      }
-    ];
   };
 }

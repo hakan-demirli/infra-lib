@@ -21,14 +21,14 @@ let
       boot ? { },
       system ? "x86_64-linux",
       loader ? "systemd-boot",
-      labels ? { },
+      hibernation ? false,
       extraModule ? { },
     }:
     inputs.nixpkgs.lib.nixosSystem {
       inherit system;
       specialArgs.host = {
         id = "boot-policy-test";
-        inherit labels;
+        inherit hibernation;
         boot = parseBoot boot;
       };
       modules = [
@@ -65,9 +65,9 @@ let
     boot.efi_registration = "fallback";
     extraModule.boot.loader.efi.canTouchEfiVariables = true;
   };
-  hibernating = evaluate { labels.hibernation = "true"; };
+  hibernating = evaluate { hibernation = true; };
   hibernatingWithCounting = evaluate {
-    labels.hibernation = "true";
+    hibernation = true;
     extraModule.boot.loader.systemd-boot.bootCounting.enable = true;
   };
   invalid = builtins.tryEval (builtins.deepSeq (parseBoot { efi_registration = "invalid"; }) true);

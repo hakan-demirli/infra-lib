@@ -5,8 +5,7 @@
   ...
 }:
 let
-  labels = if host == null then { } else (host.labels or { });
-  enable = (labels.tablet or null) == "true";
+  enable = host != null && (host.hardware.tablet_mode or false);
 in
 {
   config = lib.mkIf enable {

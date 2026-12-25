@@ -250,6 +250,13 @@ let
       '';
     };
 
+  controller = ''
+    deploy = {
+      controller = true;
+      cache_public_key = "test-cache-1:AAAA";
+    };
+  '';
+
   validHost = id: extra: ''
     {
       id = "${id}";
@@ -697,7 +704,7 @@ let
             managed = true;
             encryption.unlock = "tpm2-pin";
           };
-          labels.hibernation = "true";
+          hibernation = true;
           monitoring.always_on = false;
         '';
       };
@@ -717,7 +724,7 @@ let
             encryption.unlock = "tpm2-pin";
             installer.enable = true;
           };
-          labels.hibernation = "true";
+          hibernation = true;
           monitoring.always_on = false;
         '';
       };
@@ -982,7 +989,7 @@ let
         "users/inventory-user.nix" = validUser "inventory-user";
         "deployment-roles/compute-role.nix" = validDeploymentRole "compute-role";
         "hosts/lab/h-sleeper.nix" = validHost "h-sleeper" ''
-          labels.hibernation = "true";
+          hibernation = true;
         '';
       };
     };
@@ -994,7 +1001,7 @@ let
         "users/inventory-user.nix" = validUser "inventory-user";
         "deployment-roles/compute-role.nix" = validDeploymentRole "compute-role";
         "hosts/lab/h-sleeper.nix" = validHost "h-sleeper" ''
-          labels.hibernation = "true";
+          hibernation = true;
           monitoring.always_on = false;
         '';
       };
@@ -1006,7 +1013,7 @@ let
       files = {
         "users/inventory-user.nix" = validUser "inventory-user";
         "deployment-roles/compute-role.nix" = validDeploymentRole "compute-role";
-        "hosts/lab/h-controller.nix" = validHost "h-controller" "deploy.controller = true;";
+        "hosts/lab/h-controller.nix" = validHost "h-controller" controller;
         "hosts/lab/h-held.nix" = validHost "h-held" ''
           deploy.hold = {
             reason = "tapeout";
@@ -1016,14 +1023,54 @@ let
       };
     };
 
+    hardware-rejects-a-hybrid-gpu-without-bus-ids = {
+      desc = "a hybrid GPU needs the PCI bus IDs of both GPUs for PRIME offload";
+      expectFail = true;
+      files = {
+        "users/inventory-user.nix" = validUser "inventory-user";
+        "deployment-roles/compute-role.nix" = validDeploymentRole "compute-role";
+        "hosts/lab/h-hybrid.nix" =
+          lib.replaceStrings
+            [ "ram_mib = 16384;" ]
+            [ ''ram_mib = 16384; gpu = "amd+nvidia"; gpu_bus_ids.amd = "PCI:6:0:0";'' ]
+            (validHost "h-hybrid" "");
+      };
+    };
+
+    hardware-accepts-a-hybrid-gpu-with-bus-ids = {
+      desc = "a hybrid GPU with both PCI bus IDs loads";
+      expectFail = false;
+      files = {
+        "users/inventory-user.nix" = validUser "inventory-user";
+        "deployment-roles/compute-role.nix" = validDeploymentRole "compute-role";
+        "hosts/lab/h-hybrid.nix" =
+          lib.replaceStrings
+            [ "ram_mib = 16384;" ]
+            [
+              ''ram_mib = 16384; gpu = "amd+nvidia"; gpu_bus_ids = { amd = "PCI:6:0:0"; nvidia = "PCI:1:0:0"; };''
+            ]
+            (validHost "h-hybrid" "");
+      };
+    };
+
+    deploy-rejects-a-controller-without-cache-key = {
+      desc = "the deploy controller serves its cache, so it names the key of the cache";
+      expectFail = true;
+      files = {
+        "users/inventory-user.nix" = validUser "inventory-user";
+        "deployment-roles/compute-role.nix" = validDeploymentRole "compute-role";
+        "hosts/lab/h-controller.nix" = validHost "h-controller" "deploy.controller = true;";
+      };
+    };
+
     deploy-rejects-two-controllers = {
       desc = "a fleet has at most one deploy controller";
       expectFail = true;
       files = {
         "users/inventory-user.nix" = validUser "inventory-user";
         "deployment-roles/compute-role.nix" = validDeploymentRole "compute-role";
-        "hosts/lab/h-controller-a.nix" = validHost "h-controller-a" "deploy.controller = true;";
-        "hosts/lab/h-controller-b.nix" = validHost "h-controller-b" "deploy.controller = true;";
+        "hosts/lab/h-controller-a.nix" = validHost "h-controller-a" controller;
+        "hosts/lab/h-controller-b.nix" = validHost "h-controller-b" controller;
       };
     };
 
@@ -1035,7 +1082,7 @@ let
         "deployment-roles/compute-role.nix" = validDeploymentRole "compute-role";
         "hosts/lab/h-controller.nix" =
           lib.replaceStrings [ ''state = "provisioned";'' ] [ ''state = "provisioning";'' ]
-            (validHost "h-controller" "deploy.controller = true;");
+            (validHost "h-controller" controller);
       };
     };
 
@@ -1045,7 +1092,7 @@ let
       files = {
         "users/inventory-user.nix" = validUser "inventory-user";
         "deployment-roles/compute-role.nix" = validDeploymentRole "compute-role";
-        "hosts/lab/h-controller.nix" = validHost "h-controller" "deploy.controller = true;";
+        "hosts/lab/h-controller.nix" = validHost "h-controller" controller;
         "hosts/lab/h-pushed.nix" = validHost "h-pushed" ''deploy.delivery = "push";'';
       };
     };
@@ -1066,7 +1113,7 @@ let
       files = {
         "users/inventory-user.nix" = validUser "inventory-user";
         "deployment-roles/compute-role.nix" = validDeploymentRole "compute-role";
-        "hosts/lab/h-controller.nix" = validHost "h-controller" "deploy.controller = true;";
+        "hosts/lab/h-controller.nix" = validHost "h-controller" controller;
         "hosts/lab/h-pushed.nix" =
           lib.replaceStrings [ ''arch = "x86_64-linux";'' ] [ ''arch = "aarch64-linux";'' ]
             (validHost "h-pushed" ''deploy.delivery = "push";'');
