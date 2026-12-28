@@ -8,6 +8,8 @@ let
       patches = [
         ./patches/nixbot-flake-update-fast-forward-only.patch
         ./patches/nixbot-agents.patch
+        # Mic92/nixbot#334, until the locked nixbot has it.
+        ./patches/nixbot-nix-eval-jobs-2-36.patch
       ];
     };
 in

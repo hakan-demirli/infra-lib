@@ -1,0 +1,40 @@
+From 628d42ca79e12e021ab0785a2aaced98c5e1a290 Mon Sep 17 00:00:00 2001
+From: zimbatm <zimbatm@zimbatm.com>
+Date: Fri, 25 Dec 2026 10:47:07 +0000
+Subject: [PATCH] nix-eval-jobs: build 2.36 against Nix 2.36
+
+nixpkgs now ships nix-eval-jobs 2.36.0. It includes
+nix/store/derivation/full-inputs.hh, which Nix 2.35 does not have, so the
+build against nixComponents_2_35 fails.
+
+Assisted-by: Claude Code (claude-opus-5-6)
+---
+ packages/nix-eval-jobs.nix | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/packages/nix-eval-jobs.nix b/packages/nix-eval-jobs.nix
+index a0468171..99e42b96 100644
+--- a/packages/nix-eval-jobs.nix
++++ b/packages/nix-eval-jobs.nix
+@@ -63,7 +63,12 @@ let
+       ]
+     );
+ 
+-  nixComponents = patchIfNeeded nixComponents_2_35;
++  # each nix-eval-jobs release compiles only against the Nix minor of its name
++  nixComponents =
++    if pkgs.lib.versionAtLeast pkgs.nix-eval-jobs.version "2.36" then
++      pkgs.nixVersions.nixComponents_2_36
++    else
++      patchIfNeeded nixComponents_2_35;
+ 
+   # memory budget scheduler, per-attribute warnings and stats
+   pinnedVersion = "2.35.3";
+@@ -87,7 +92,6 @@ let
+     );
+ in
+ (pkgs.nix-eval-jobs.override {
+-  # nix-eval-jobs 2.35.x requires Nix >= 2.35 (tryEnterPrivateMountNamespace)
+   inherit nixComponents;
+ }).overrideAttrs
+   (
