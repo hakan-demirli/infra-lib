@@ -362,6 +362,15 @@ let
     };
     services.cluster-nix-farm.builder.enable = true;
   };
+  nixFarmFarBuilder =
+    limits:
+    nixFarmOn "builder" {
+      system.nixBuilds = nixFarmBuilderLimits // limits;
+      services.cluster-nix-farm.builder = {
+        enable = true;
+        buildSecondsLeast = 60;
+      };
+    };
   nixFarmRoomManager = {
     open = "/run/rooms/open";
     close = "/run/rooms/close";
@@ -860,9 +869,10 @@ let
       && slurmController.system.nixBuilds.roomManager != null
       && slurmController.system.nixBuilds.roomMemoryMostMib == null
       && slurmNode.system.nixBuilds.roomManager == null
-      # (40960 - 64) * 64 / 65
-      && slurmNode.system.nixBuilds.roomMemoryMostMib == 40266
-      && slurmNode.system.nixBuilds.roomCpusMost == 16;
+      # (40960 - 8 * 64) * 64 / 65
+      && slurmNode.system.nixBuilds.roomMemoryMostMib == 39825
+      && slurmNode.system.nixBuilds.roomCpusMost == 16
+      && slurmNode.system.nixBuilds.roomCpusStep == 2;
     nix-farm-scheduler-keeps-the-queue-and-runs-no-builds =
       let
         daemon = nixFarmScheduler.services.nix-grpc-daemon;
@@ -907,7 +917,24 @@ let
           "2048M"
           "--room-cpus-most"
           "4"
+          "--room-cpus-step"
+          "1"
         ];
+    nix-farm-builder-far-from-the-caches-says-which-builds-are-worth-the-way =
+      lib.hasSuffix "--room-cpus-step 2 --build-seconds-least 60" (
+        lib.concatStringsSep " "
+          (nixFarmFarBuilder {
+            roomMemoryMostMib = 2048;
+            roomCpusMost = 4;
+            roomCpusStep = 2;
+          }).services.nix-grpc-daemon.extraFlags
+      )
+      && hasFailure "roomCpusMost is not a multiple" (nixFarmFarBuilder {
+        roomMemoryMostMib = 2048;
+        roomCpusMost = 4;
+        roomCpusStep = 3;
+      })
+      && hasFailure "buildSecondsLeast needs a builder with rooms" (nixFarmFarBuilder { });
     nix-farm-scheduler-with-a-room-manager-asks-it-for-rooms =
       let
         daemon = nixFarmSchedulerWithRooms.services.nix-grpc-daemon;

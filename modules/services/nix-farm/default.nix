@@ -52,7 +52,7 @@ let
       read -r request first second third
       case $request in
         open)
-          [[ $first =~ ^[0-9]{1,9}$ && $second =~ ^[0-9]{1,4}$ && $third =~ ^[A-Za-z0-9._,-]{1,4096}$ ]] || exit 64
+          [[ $first =~ ^[0-9]{1,9}$ && $second =~ ^[0-9]{1,4}$ && $third =~ ^[A-Za-z0-9._-]{1,253}$ ]] || exit 64
           ${roomManager.open} "$first" "$second" "$third"
           ;;
         close)
@@ -390,6 +390,20 @@ in
         default = 20;
         description = "Free space of the store below which the builder takes no builds.";
       };
+      buildSecondsLeast = mkOption {
+        type = types.nullOr types.ints.positive;
+        default = null;
+        description = ''
+          For a builder with a slow way to the caches, when builds run in
+          rooms: the inputs of a build then take longer to come than a short
+          build runs. A build is worth the way when the last build of its
+          name took so many seconds or more. The others, also those that the
+          farm did not build before, prefer the other builders. This is a
+          preference and not a limit: such a build comes here too when it
+          found no place on another builder for ten seconds, and at once
+          when no other builder is up. Null: no build prefers another one.
+        '';
+      };
     };
 
     agents.hosts = mkOption {
@@ -496,7 +510,10 @@ in
       default = 8192;
       description = ''
         The most memory of a room that the scheduler asks for more than
-        one build. A build that needs more gets a room of its own.
+        one build. A build that needs more gets a room of its own. A room
+        has no larger part of the CPUs of its host than of the memory, so a
+        build that uses many CPUs gets a room with more memory than it
+        needs. Other builds run there too when no other room comes for them.
       '';
     };
 
@@ -567,6 +584,10 @@ in
           {
             assertion = !cfg.builder.enable || config.system.nixBuilds.enable;
             message = "services.cluster-nix-farm.builder needs system.nixBuilds: a builder without limits can take all the memory of the host.";
+          }
+          {
+            assertion = cfg.builder.buildSecondsLeast == null || builderRooms;
+            message = "services.cluster-nix-farm.builder.buildSecondsLeast needs a builder with rooms: only then does the scheduler know how long the builds take.";
           }
           {
             assertion =
@@ -815,16 +836,23 @@ in
           advertise = "\${NIX_FARM_ADDRESS}:${toString ports.daemon}";
           # With rooms, the memory of the rooms is the limit of the builds.
           maxJobs = if builderRooms then mostBuilds else config.system.nixBuilds.jobs;
-          extraFlags = lib.optionals builderRooms [
-            "--build-rooms"
-            config.system.nixBuilds.rooms
-            "--build-results"
-            config.system.nixBuilds.buildResults
-            "--room-memory-most"
-            "${toString config.system.nixBuilds.roomMemoryMostMib}M"
-            "--room-cpus-most"
-            (toString config.system.nixBuilds.roomCpusMost)
-          ];
+          extraFlags =
+            lib.optionals builderRooms [
+              "--build-rooms"
+              config.system.nixBuilds.rooms
+              "--build-results"
+              config.system.nixBuilds.buildResults
+              "--room-memory-most"
+              "${toString config.system.nixBuilds.roomMemoryMostMib}M"
+              "--room-cpus-most"
+              (toString config.system.nixBuilds.roomCpusMost)
+              "--room-cpus-step"
+              (toString config.system.nixBuilds.roomCpusStep)
+            ]
+            ++ lib.optionals (cfg.builder.buildSecondsLeast != null) [
+              "--build-seconds-least"
+              (toString cfg.builder.buildSecondsLeast)
+            ];
           minFree = "${toString cfg.builder.minFreeGiB}G";
         };
 

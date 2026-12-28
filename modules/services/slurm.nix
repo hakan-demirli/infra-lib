@@ -108,21 +108,17 @@ let
   commands = "/run/current-system/sw/bin";
   # Above the memory of its builds, the job of a room has 64 MiB for the
   # program of the room and a 64th part for the processes that wait for the
-  # builds: the smallest build has 256 MiB. This is the most that the builds
-  # of one room can have on a node.
-  roomMemoryMostMib = realMemoryMib: (realMemoryMib - 64) * 64 / 65;
+  # builds: the smallest build has 256 MiB. A room has one core or more. This
+  # is the most that the builds of all the rooms can have on a node, however
+  # many rooms there are.
+  roomMemoryMostMib = node: (node.realMemoryMib - 64 * node.sockets * node.coresPerSocket) * 64 / 65;
   openRoom = pkgs.writeShellApplication {
     name = "nix-farm-slurm-open-room";
-    runtimeInputs = [ pkgs.coreutils ];
     text = ''
-      mib=$1 cpus=$2 nodes=$3
-      # Slurm takes one of the nodes when the others are out.
-      exclude=$(comm -23 \
-        <(${commands}/sinfo --noheader --Node --partition=${roomsPartition} --format=%N | sort -u) \
-        <(tr ',' '\n' <<< "$nodes" | sort -u) | paste -sd, -)
+      mib=$1 cpus=$2 node=$3
       job=$(${commands}/sbatch --parsable --partition=${roomsPartition} --job-name=${roomJob} \
-        --nodes=1 --ntasks=1 --cpus-per-task="$cpus" --mem="$((mib + 64 + mib / 64))" \
-        ''${exclude:+--exclude="$exclude"} --chdir=/ --output=/dev/null --error=/dev/null \
+        --nodelist="$node" --nodes=1 --ntasks=1 --cpus-per-task="$cpus" --mem="$((mib + 64 + mib / 64))" \
+        --chdir=/ --output=/dev/null --error=/dev/null \
         --wrap "exec ${commands}/${roomJobProgram} $((mib * 1048576)) $cpus")
       echo "''${job%%;*}"
     '';
@@ -276,8 +272,10 @@ in
             node = nodeAttrsFor host.id;
           in
           {
-            roomMemoryMostMib = roomMemoryMostMib node.realMemoryMib;
+            roomMemoryMostMib = roomMemoryMostMib node;
             roomCpusMost = node.sockets * node.coresPerSocket * node.threadsPerCore;
+            # Slurm gives a job whole cores.
+            roomCpusStep = node.threadsPerCore;
           }
         ))
         # The controller asks Slurm for the rooms.

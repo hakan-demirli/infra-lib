@@ -384,13 +384,18 @@ in
       default = null;
       description = "CPUs that one room of the host can have at most.";
     };
+    roomCpusStep = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 1;
+      description = "CPUs that the resource manager gives a room together, such as the threads of one core.";
+    };
     roomManager = lib.mkOption {
       type = lib.types.nullOr (
         lib.types.submodule {
           options = {
             open = lib.mkOption {
               type = lib.types.path;
-              description = "Program that gets the memory of the builds of a room in MiB, the CPUs of the room and the names of nodes with commas between them. It asks for a room on one of the nodes and prints the id of the room.";
+              description = "Program that gets the memory of the builds of a room in MiB, the CPUs of the room and the name of a node. It asks for a room on the node and prints the id of the room.";
             };
             close = lib.mkOption {
               type = lib.types.path;
@@ -442,6 +447,10 @@ in
       {
         assertion = (cfg.roomMemoryMostMib == null) == (cfg.roomCpusMost == null);
         message = "system.nixBuilds.roomMemoryMostMib and system.nixBuilds.roomCpusMost need each other.";
+      }
+      {
+        assertion = cfg.roomCpusMost == null || lib.mod cfg.roomCpusMost cfg.roomCpusStep == 0;
+        message = "system.nixBuilds.roomCpusMost is not a multiple of system.nixBuilds.roomCpusStep.";
       }
     ];
 
