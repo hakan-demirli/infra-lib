@@ -8,16 +8,17 @@ let
   cfg = config.services.cluster-forgejo;
   forgejo = config.services.forgejo;
 
-  # The project API of forgejo/forgejo#13714, which no Forgejo release has yet.
+  # The development branch of Forgejo 18. The databases already have its
+  # migrations, so no older release opens them. Forgejo 18 in nixpkgs replaces it.
   # Its tests expect the Go 1.27 toolchain that the branch pins.
   package =
     (pkgs.callPackage
       (import "${pkgs.path}/pkgs/by-name/fo/forgejo/generic.nix" {
-        version = "18.0.0-dev-288-2d12edec";
-        rev = "2d12edec93f56743a2ad5519be86e61d707aa11e";
-        hash = "sha256-UyJyDSXM5y/3c/vxNzJFOCGPP99cTzBdx/8ivQFVLKQ=";
-        npmDepsHash = "sha256-IjWhDYewobHG57taeJLKjhm/6/YKH5uiEse1nos3g3I=";
-        vendorHash = "sha256-JU/6fW+FSwYINXVMpxPFym3lFYBzUlUSG3SVl3Hbzrw=";
+        version = "18.0.0-dev-3371d343";
+        rev = "3371d3432446bdf543d64787ef8f235f0d966f35";
+        hash = "sha256-CMxDCyXGrxuBf465BTW2BpaHX1WItAqsq4C64+qQZqg=";
+        npmDepsHash = "sha256-VS4mkuvV9FBJhtemvgNP3PbJqX59KBkSLpm8n3b35pY=";
+        vendorHash = "sha256-QIlcD5hPtvPtgdoIq3eiZmglPYLNABUlhv7VGbJJkgk=";
       })
       {
         forgejo = package;
