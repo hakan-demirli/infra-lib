@@ -28,6 +28,9 @@ let
       (old: {
         # The branch already has the upstream commit of nixpkgs' go_1_27.patch.
         patches = lib.filter (patch: (patch.name or "") != "go_1_27.patch") old.patches;
+        # The x86_64-linux build runs the test suite. The farm emulates the other
+        # systems, and there the suite takes two hours.
+        doCheck = old.doCheck && pkgs.stdenv.hostPlatform.isx86_64;
       });
 
   useSops = cfg.admin.password.source == "sops";
