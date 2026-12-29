@@ -146,6 +146,7 @@ in
       mkDiskoInstallerBundle
       ;
     mkHost = mkHostFn;
+    crossCompiled = import (libDir + "/cross-compiled.nix");
     hardware = import (libDir + "/hardware.nix");
     ports = import (libDir + "/fleet-ports.nix");
     mkRelocatedClosure = import (libDir + "/relocated-closure");
