@@ -12,6 +12,10 @@
     '';
   };
 
+  # libvirtd starts machined without its socket. systemd then refuses to start
+  # the socket, and a switch that starts libvirtd first fails.
+  systemd.services.systemd-machined.wants = [ "systemd-machined.socket" ];
+
   environment.systemPackages = with pkgs; [
     virtiofsd
     virt-viewer
